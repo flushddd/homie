@@ -172,18 +172,52 @@ class ContainerGeometryCommand(CommandTerm):
 
   def _hard_reach_mask(self, grasp, env_ids: torch.Tensor) -> torch.Tensor:
     """True where the grasp needs bend/squat help (Homie hard reach)."""
+    # Non-waist envs clear ``target_position`` to 0, which would look like a
+    # low squat (z=0 < low_body_z_max) and keep a crate after the grasp ends.
+    waist = grasp.is_waist[env_ids].squeeze(-1) > 0.5
     need_waist = grasp.need_waist[env_ids].squeeze(-1) > 0.5
     body_z = grasp.target_position[env_ids, 2]
     low = body_z < float(self.cfg.low_body_z_max)
     if bool(self.cfg.presence_requires_need_waist) and bool(
       self.cfg.presence_also_on_low_z
     ):
-      return need_waist | low
-    if bool(self.cfg.presence_requires_need_waist):
-      return need_waist
-    if bool(self.cfg.presence_also_on_low_z):
-      return low
-    return torch.ones(len(env_ids), device=self.device, dtype=torch.bool)
+      hard = need_waist | low
+    elif bool(self.cfg.presence_requires_need_waist):
+      hard = need_waist
+    elif bool(self.cfg.presence_also_on_low_z):
+      hard = low
+    else:
+      hard = torch.ones(len(env_ids), device=self.device, dtype=torch.bool)
+    return hard & waist
+
+  def _grasp_holds_crate(self) -> torch.Tensor:
+    """True while the grasp that justified the crate is still active."""
+    try:
+      grasp = self._env.command_manager.get_term("grasp")
+    except Exception:  # noqa: BLE001
+      return torch.ones(self.num_envs, device=self.device, dtype=torch.bool)
+    ids = torch.arange(self.num_envs, device=self.device)
+    hold = self._hard_reach_mask(grasp, ids)
+    if bool(self.cfg.presence_requires_reach):
+      hold = hold & (grasp.is_target.squeeze(-1) > 0.5)
+    # Cleared waist commands sit at the pelvis; a crate there covers the torso.
+    xy = torch.linalg.norm(grasp.target_position[:, :2], dim=-1)
+    return hold & (xy > 1e-3)
+
+  def _drop_stale_crates(self) -> None:
+    """Hide crates whose grasp command has already ended."""
+    if not bool(self.cfg.sample_around_grasp):
+      return
+    stale = (self.present > 0.5) & (~self._grasp_holds_crate())
+    # Play checkbox owns the viewed env and may keep a crate without a grasp.
+    if self._gui_wants_container() and self._gui_get_env_idx is not None:
+      stale[int(self._gui_get_env_idx())] = False
+    if not bool(stale.any()):
+      return
+    ids = stale.nonzero(as_tuple=False).flatten()
+    self.present[ids] = 0.0
+    self.container[ids] = 0.0
+    self._grasp_offset_xy[ids] = 0.0
 
   def _resample_around_grasp(self, env_ids: torch.Tensor) -> None:
     """Phase-3: full-range grasp; crate on all hard-reach targets (optional relocate)."""
@@ -256,7 +290,11 @@ class ContainerGeometryCommand(CommandTerm):
 
   def _follow_grasp_for_present(self) -> None:
     """Keep present containers centered on the current grasp (play slider / crawl)."""
-    ids = (self.present > 0.5).nonzero(as_tuple=False).flatten()
+    hold = self._grasp_holds_crate()
+    if self._gui_wants_container() and self._gui_get_env_idx is not None:
+      hold = hold.clone()
+      hold[int(self._gui_get_env_idx())] = True
+    ids = ((self.present > 0.5) & hold).nonzero(as_tuple=False).flatten()
     if len(ids) == 0:
       return
     grasp = self._env.command_manager.get_term("grasp")
@@ -505,6 +543,9 @@ class ContainerGeometryCommand(CommandTerm):
     # Also re-center on grasp so play Viser / arm crawl keep a closed bin.
     del env_ids
     self._apply_gui_presence()
+    # Grasp and crate resample on separate timers. Drop the crate as soon as
+    # the waist/hard-reach command ends so follow cannot snap it onto the torso.
+    self._drop_stale_crates()
     if self.cfg.sample_around_grasp and bool(self.present.any()):
       self._follow_grasp_for_present()
       self.sync_walls_to_sim()

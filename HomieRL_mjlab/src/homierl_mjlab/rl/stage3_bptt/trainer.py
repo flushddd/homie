@@ -50,6 +50,62 @@ def _pack_actor_out(out: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> to
   return out
 
 
+def _upright_mask_from_loco(
+  loco: torch.Tensor, *, one_step: int = 229, hist: int = 6
+) -> torch.Tensor:
+  """True when last hist frame has ``is_waist=0`` (loco-idle only).
+
+  Do not use extend_dist≈0: waist-on + reachable targets also have extend≈0,
+  and treating those as upright zero-targets / abs-loss fights real bend BC.
+  """
+  # Phase-3 actor: proprio(68)+actions(17)+grasp(7)+…; grasp=[ith,is_waist,ext,…]
+  proprio = 68
+  act_slots = 17
+  is_waist_i = proprio + act_slots + 1
+  if loco.shape[-1] < hist * one_step:
+    # Fallback: treat all as upright (no extra weight).
+    return torch.ones(loco.shape[0], device=loco.device, dtype=torch.bool)
+  base = (hist - 1) * one_step
+  is_waist = loco[:, base + is_waist_i]
+  return is_waist < 0.5
+
+
+def _body_mse_weighted(
+  pred: torch.Tensor,
+  tgt: torch.Tensor,
+  *,
+  waist_weight: float = 1.0,
+  waist_slice: slice = slice(12, 14),
+  upright_mask: torch.Tensor | None = None,
+  upright_waist_weight: float = 1.0,
+) -> torch.Tensor:
+  """Per-dim MSE; upweight waist_roll/pitch (LOCO idx 12:14).
+
+  When ``upright_mask`` is set, waist dims on those rows use
+  ``upright_waist_weight`` (usually > waist_weight) so bend-mode labels do not
+  dominate standing BC.
+  """
+  err2 = (pred - tgt).pow(2)
+  if err2.shape[-1] < 14:
+    return err2.mean()
+  ww = float(waist_weight)
+  # waist_weight=0 → legs-only MSE (dims :12), used with body_waist_use_teacher.
+  if ww <= 0.0:
+    return err2[..., :12].mean()
+  scale = torch.ones(err2.shape[-1], device=err2.device, dtype=err2.dtype)
+  scale[waist_slice] = ww
+  err2 = err2 * scale.view(*([1] * (err2.ndim - 1)), -1)
+  uw = float(upright_waist_weight)
+  if upright_mask is not None and uw != ww and uw > 0.0:
+    m = upright_mask.reshape(-1).to(device=err2.device)
+    if m.numel() == err2.shape[0] and bool(m.any()):
+      # Replace waist weight with upright weight on masked rows.
+      boost = uw / max(ww, 1e-6)
+      err2 = err2.clone()
+      err2[m, waist_slice] = err2[m, waist_slice] * boost
+  return err2.mean()
+
+
 class Stage3BpttTrainer:
   """Alternating: WM → critic → BPTT actor (+ teacher BC for body_ee)."""
 
@@ -136,11 +192,87 @@ class Stage3BpttTrainer:
     self.iter = 0
     self.nan_streak = 0
     self._last_good: dict | None = None
+    self._body_frozen = False
+    self._iters_since_arm_unlock = 0
     # Progressive curriculum: when False, imag zeros EE delta (body-only phase).
     self.arm_unlocked = not (
       bool(getattr(cfg, "curriculum_auto", False)) and self.body_ee
     )
+    # Static (non-auto) runs start unlocked — freeze body immediately if configured.
+    self.set_arm_unlocked(self.arm_unlocked)
     self.snapshot_good()
+
+  def _body_params(self) -> list[nn.Parameter]:
+    if getattr(self.actor, "body_net", None) is None:
+      return []
+    return list(self.actor.body_net.parameters())
+
+  def _ee_params(self) -> list[nn.Parameter]:
+    if getattr(self.actor, "ee_net", None) is not None:
+      return list(self.actor.ee_net.parameters())
+    return [p for n, p in self.actor.named_parameters() if "body_net" not in n]
+
+  def _rebuild_actor_opt(self, *, freeze_body: bool) -> None:
+    """Adam on ee-only when body frozen; full actor otherwise (fresh moments)."""
+    lr = float(self.cfg.actor_lr)
+    params = self._ee_params() if freeze_body else list(self.actor.parameters())
+    if not params:
+      params = list(self.actor.parameters())
+    self.opt_actor = torch.optim.Adam(params, lr=lr)
+
+  def set_arm_unlocked(self, unlocked: bool) -> None:
+    """Curriculum hook: unlock EE training; optionally freeze loco body_net.
+
+    If ``freeze_body_delay_iters>0``, keep body trainable after unlock until
+    ``tick_body_freeze()`` hits the delay (avoids freeze-on-spike at unlock).
+    """
+    unlocked = bool(unlocked)
+    was = bool(self.arm_unlocked)
+    self.arm_unlocked = unlocked
+    if unlocked and not was:
+      self._iters_since_arm_unlock = 0
+    if not unlocked:
+      self._iters_since_arm_unlock = 0
+      self._apply_body_freeze(False)
+      return
+    delay = int(getattr(self.cfg, "freeze_body_delay_iters", 0) or 0)
+    if delay > 0:
+      # Stay trainable; freeze later via tick_body_freeze.
+      self._apply_body_freeze(False)
+      return
+    want_freeze = (
+      self.body_ee
+      and bool(getattr(self.cfg, "freeze_body_after_unlock", True))
+      and getattr(self.actor, "body_net", None) is not None
+    )
+    self._apply_body_freeze(want_freeze)
+
+  def _apply_body_freeze(self, want_freeze: bool) -> None:
+    want_freeze = bool(want_freeze) and getattr(self.actor, "body_net", None) is not None
+    for p in self._body_params():
+      p.requires_grad_(not want_freeze)
+    if want_freeze != self._body_frozen:
+      self._rebuild_actor_opt(freeze_body=want_freeze)
+      self._body_frozen = want_freeze
+      print(
+        f"[stage3_bptt] body_net {'FROZEN' if want_freeze else 'trainable'} "
+        f"(arm_unlocked={self.arm_unlocked}, "
+        f"since_unlock={self._iters_since_arm_unlock})"
+      )
+
+  def tick_body_freeze(self) -> bool:
+    """After unlock, freeze body once delay elapses. Returns True if newly frozen."""
+    if not self.arm_unlocked or self._body_frozen:
+      return False
+    if not bool(getattr(self.cfg, "freeze_body_after_unlock", True)):
+      return False
+    delay = int(getattr(self.cfg, "freeze_body_delay_iters", 0) or 0)
+    self._iters_since_arm_unlock += 1
+    if delay > 0 and self._iters_since_arm_unlock < delay:
+      return False
+    before = self._body_frozen
+    self._apply_body_freeze(True)
+    return (not before) and bool(self._body_frozen)
 
   def snapshot_good(self) -> None:
     self._last_good = {
@@ -284,9 +416,147 @@ class Stage3BpttTrainer:
         pt.data.mul_(1.0 - cfg.target_critic_tau).add_(cfg.target_critic_tau * p.data)
     return out
 
+  def _update_actor_body_bc(self) -> dict[str, float]:
+    """BODY-phase loco distill: MSE(a_body, teacher) on real replay windows only."""
+    cfg = self.cfg
+    w_t = float(cfg.w_teacher)
+    if w_t <= 0.0 or not self.body_ee:
+      return {"actor_loss": 0.0, "w_teacher": 0.0, "body_phase_bc_only": 1.0}
+    if getattr(self.actor, "body_net", None) is None:
+      return {"actor_loss": float("nan"), "body_phase_bc_only": 1.0}
+    # Longer windows → more BC samples per update (wm_window default 8).
+    horizon = max(1, int(cfg.wm_window))
+    batch = max(64, int(cfg.wm_batch))
+    windows = self.replay.sample_contiguous_windows(
+      batch,
+      horizon,
+      num_envs_hint=getattr(self, "num_envs_hint", None),
+    )
+    (
+      _states,
+      _controls,
+      _rewards,
+      _terms,
+      _truncs,
+      _goals,
+      _geoms,
+      _present,
+      teacher_body,
+      _actor_logged,
+      loco_obs,
+    ) = self._unpack_windows(windows)
+    if teacher_body is None or loco_obs is None:
+      return {
+        "actor_loss": float("nan"),
+        "teacher_mse": float("nan"),
+        "body_phase_bc_only": 1.0,
+        "w_teacher": w_t,
+      }
+    # teacher_body / loco_obs: (B, H, ·) for H=horizon (controls length H).
+    loco = loco_obs.reshape(-1, loco_obs.shape[-1])
+    tgt = teacher_body.reshape(-1, teacher_body.shape[-1]).detach()
+    if loco.shape[-1] != int(self.loco_obs_dim):
+      raise RuntimeError(
+        f"loco_obs dim {loco.shape[-1]} != loco_obs_dim {self.loco_obs_dim}"
+      )
+    pred = self.actor._clip_body(self.actor.body_net(loco))
+    hist = max(1, int(getattr(cfg, "loco_history_length", 6)))
+    one = max(1, int(self.loco_obs_dim) // hist)
+    upright = _upright_mask_from_loco(loco, one_step=one, hist=hist)
+    # Legs-only BC only when ablating with teacher-spliced waist at exec.
+    waist_from_teacher = bool(getattr(cfg, "body_waist_use_teacher", False))
+    ww = (
+      0.0
+      if waist_from_teacher
+      else float(getattr(cfg, "body_bc_waist_weight", 1.0))
+    )
+    uw = (
+      0.0
+      if waist_from_teacher
+      else float(getattr(cfg, "body_bc_upright_waist_weight", 1.0))
+    )
+    teacher_mse = _body_mse_weighted(
+      pred,
+      tgt,
+      waist_weight=ww,
+      upright_mask=upright,
+      upright_waist_weight=uw,
+    )
+    loss = w_t * teacher_mse
+    # Dedicated upright-waist L2 → 0 (not diluted by 14-D mean MSE).
+    waist_abs_loss = torch.zeros((), device=pred.device, dtype=pred.dtype)
+    w_abs = float(getattr(cfg, "body_bc_upright_waist_abs_loss", 0.0))
+    if (
+      (not waist_from_teacher)
+      and w_abs > 0.0
+      and pred.shape[-1] >= 14
+      and bool(upright.any())
+    ):
+      waist_abs_loss = pred[upright, 12:14].pow(2).mean()
+      loss = loss + w_abs * waist_abs_loss
+    out = self._step_or_skip(
+      loss=loss, opt=self.opt_actor, module=self.actor, key="actor_loss"
+    )
+    gn = out.get("actor_loss_grad_norm", out.get("actor_grad_norm", 0.0))
+    pred_wp = pred[:, 13].detach() if pred.shape[-1] > 13 else None
+    pred_wp_up = (
+      pred_wp[upright]
+      if pred_wp is not None and bool(upright.any())
+      else None
+    )
+    mapped = {
+      "actor_loss": out.get("actor_loss", float("nan")),
+      "actor_grad_norm": float(gn) if gn == gn else 0.0,
+      "teacher_mse": float(teacher_mse.detach().item())
+      if _finite(teacher_mse)
+      else float("nan"),
+      "upright_waist_abs_loss": float(waist_abs_loss.detach().item())
+      if _finite(waist_abs_loss)
+      else float("nan"),
+      "actor_a_body_norm": float(pred.detach().norm(dim=-1).mean().item()),
+      "actor_a_ee_norm": 0.0,
+      "J_mean": 0.0,
+      "w_teacher": w_t,
+      "body_bc_waist_weight": float(getattr(cfg, "body_bc_waist_weight", 1.0)),
+      "body_bc_upright_frac": float(upright.float().mean().item()),
+      "teacher_waist_pitch_mean": float(tgt[:, 13].mean().item())
+      if tgt.shape[-1] > 13
+      else float("nan"),
+      "pred_waist_pitch_mean": float(pred_wp.mean().item())
+      if pred_wp is not None
+      else float("nan"),
+      "pred_waist_pitch_upright_mean": float(pred_wp_up.mean().item())
+      if pred_wp_up is not None
+      else float("nan"),
+      "pred_waist_pitch_upright_abs": float(pred_wp_up.abs().mean().item())
+      if pred_wp_up is not None
+      else float("nan"),
+      "body_phase_bc_only": 1.0,
+      "grad_body_bptt": 0.0,
+      "grad_body_mse": float("nan"),
+      "grad_body_mse_x_w": float("nan"),
+      "grad_body_cos_mse_bptt": 0.0,
+      "imag_reward_clip_frac": 0.0,
+      "imag_present_frac": 0.0,
+      "imag_use_palm_step": 0.0,
+    }
+    if out.get("actor_loss_skipped"):
+      mapped["actor_skipped"] = 1.0
+    if out.get("actor_loss_restored"):
+      mapped["actor_restored"] = 1.0
+    return mapped
+
   def update_actor_bptt(self) -> dict[str, float]:
     """Freeze WM + critic **weights**; grads still flow through WM/critic inputs."""
     cfg = self.cfg
+    # BODY: pure teacher BC on real trajectories (imag J fights distill otherwise).
+    if (
+      self.body_ee
+      and (not self.arm_unlocked)
+      and bool(getattr(cfg, "body_phase_bc_only", True))
+    ):
+      return self._update_actor_body_bc()
+
     windows = self.replay.sample_contiguous_windows(
       max(32, cfg.wm_batch // 4),
       1,
@@ -342,6 +612,9 @@ class Stage3BpttTrainer:
         a_body_t, a_ee_t = a_out
         if not self.arm_unlocked:
           a_ee_t = torch.zeros_like(a_ee_t)
+        # Unlock + freeze: stop imag grads into loco/waist (keep BODY BC).
+        if self._body_frozen:
+          a_body_t = a_body_t.detach()
         a = torch.cat((a_body_t, a_ee_t), dim=-1)
         if a0_body is None:
           a0_body, a0_ee = a_body_t, a_ee_t
@@ -413,15 +686,26 @@ class Stage3BpttTrainer:
     loss = -j.mean()
 
     # Teacher BC on real logged targets at window start (body head only).
+    # Skip when body_net frozen — MSE cannot update it and would only waste graph.
     w_t = float(cfg.w_teacher) if self.body_ee else 0.0
     if (
       self.body_ee
+      and (not self._body_frozen)
       and teacher_body is not None
       and a0_body is not None
       and w_t > 0.0
     ):
       tgt = teacher_body[:, 0].detach()
-      teacher_mse = F.mse_loss(a0_body, tgt)
+      ww = (
+        0.0
+        if bool(getattr(cfg, "body_waist_use_teacher", False))
+        else float(getattr(cfg, "body_bc_waist_weight", 1.0))
+      )
+      teacher_mse = _body_mse_weighted(
+        a0_body,
+        tgt,
+        waist_weight=ww,
+      )
       loss = loss + w_t * teacher_mse
 
     # Diagnostic: body_net grad norms for MSE vs BPTT (same batch, before step).
@@ -430,6 +714,7 @@ class Stage3BpttTrainer:
     body_grad_cos = float("nan")
     if (
       self.body_ee
+      and (not self._body_frozen)
       and a0_body is not None
       and getattr(self.actor, "body_net", None) is not None
     ):
@@ -478,7 +763,9 @@ class Stage3BpttTrainer:
       "imag_reward_clip_frac": float(clip_hits) / max(clip_total, 1),
       "imag_present_frac": float(present.mean().item()),
       "imag_use_palm_step": 1.0 if use_palm else 0.0,
-      "w_teacher": w_t,
+      "w_teacher": w_t if not self._body_frozen else 0.0,
+      "body_frozen": 1.0 if self._body_frozen else 0.0,
+      "body_phase_bc_only": 0.0,
       "grad_body_mse": body_grad_mse,
       "grad_body_bptt": body_grad_bptt,
       "grad_body_mse_x_w": (
@@ -512,8 +799,16 @@ class Stage3BpttTrainer:
       logs.update(self.update_world_model())
     for _ in range(self.cfg.critic_updates_per_iter):
       logs.update(self.update_critic())
-    for _ in range(self.cfg.actor_updates_per_iter):
+    n_actor = int(self.cfg.actor_updates_per_iter)
+    if (
+      self.body_ee
+      and (not self.arm_unlocked)
+      and bool(getattr(self.cfg, "body_phase_bc_only", True))
+    ):
+      n_actor = max(n_actor, int(getattr(self.cfg, "body_phase_actor_updates", 8)))
+    for _ in range(n_actor):
       logs.update(self.update_actor_bptt())
+    logs["actor_updates"] = float(n_actor)
     self.iter += 1
     logs["iter"] = float(self.iter)
 
@@ -566,6 +861,7 @@ class Stage3BpttTrainer:
         else 0
       ),
       "arm_unlocked": bool(self.arm_unlocked),
+      "body_frozen": bool(self._body_frozen),
     }
 
   def load_state_dict(self, sd: dict, *, allow_legacy: bool = False) -> None:
@@ -599,7 +895,12 @@ class Stage3BpttTrainer:
     self.critic.load_state_dict(sd["critic"])
     self.critic_tgt.load_state_dict(sd["critic_tgt"])
     self.wm.load_state_dict(sd["wm"])
-    self.opt_actor.load_state_dict(sd["opt_actor"])
+    # May rebuild Adam (ee-only); load opt after so param groups match.
+    self.set_arm_unlocked(bool(sd.get("arm_unlocked", self.arm_unlocked)))
+    try:
+      self.opt_actor.load_state_dict(sd["opt_actor"])
+    except (ValueError, RuntimeError) as exc:
+      print(f"[warn] opt_actor not restored after body freeze: {exc}")
     self.opt_critic.load_state_dict(sd["opt_critic"])
     self.opt_wm.load_state_dict(sd["opt_wm"])
     self.iter = int(sd.get("iter", 0))

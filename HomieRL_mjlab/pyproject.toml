@@ -8,6 +8,7 @@ dependencies = [
   "mjlab>=1.1.0",
   "torch",
   "tensordict",
+  "torchvision",
 ]
 
 [build-system]
@@ -19,6 +20,16 @@ homierl_mjlab = "homierl_mjlab"
 
 [tool.uv]
 package = true
+
+# NVIDIA driver 575.x exposes CUDA 12.9; default PyPI torch (cu130) will not initialize.
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu129" }
+torchvision = { index = "pytorch-cu129" }
 
 [tool.ruff]
 indent-width = 2

@@ -194,6 +194,83 @@ def inject_subgoal_into_grasp(
     grasp._update_extend_dist()
 
 
+def _grasp_idle_fields(grasp) -> tuple[str, ...]:
+  names = (
+    "is_waist",
+    "is_target",
+    "is_target_height",
+    "target_position",
+    "target_arm",
+    "need_waist",
+    "extend_dist",
+    "is_reachable",
+    "target_pos_w",
+  )
+  return tuple(n for n in names if hasattr(grasp, n))
+
+
+def snapshot_grasp_rows(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+  """Clone grasp buffers for ``env_ids`` (for temporary idle loco queries)."""
+  grasp = env.command_manager.get_term("grasp")
+  out: dict[str, torch.Tensor] = {}
+  if env_ids.numel() == 0:
+    return out
+  for name in _grasp_idle_fields(grasp):
+    out[name] = getattr(grasp, name)[env_ids].detach().clone()
+  return out
+
+
+def restore_grasp_rows(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor,
+  snap: dict[str, torch.Tensor],
+) -> None:
+  """Write ``snapshot_grasp_rows`` back (undo temporary idle clear)."""
+  if env_ids.numel() == 0 or not snap:
+    return
+  grasp = env.command_manager.get_term("grasp")
+  for name, val in snap.items():
+    if hasattr(grasp, name):
+      getattr(grasp, name)[env_ids] = val
+
+
+def clear_grasp_idle_for_loco(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None = None,
+) -> None:
+  """Match oracle/phase-2 idle grasp obs: flags + XYZ all zero.
+
+  Stage3 play used to inject palm into ``target_position`` while clearing
+  ``is_waist``. Phase-2 HIM never saw ``is_waist=0`` with nonzero tx/ty/tz
+  (idle zeros the whole grasp trail) — that OOD made remapped ``18600``
+  banana in BPTT play while ``play_stage3_oracle_subgoal`` stayed fine.
+
+  Train BODY must ``snapshot_grasp_rows`` + ``restore_grasp_rows`` around the
+  loco query — clearing without restore permanently kills ``is_waist`` until
+  the next 4s resample (TB: is_waist_frac collapsed to ~3%).
+  """
+  grasp = env.command_manager.get_term("grasp")
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device)
+  if env_ids.numel() == 0:
+    return
+  grasp.is_waist[env_ids] = 0.0
+  grasp.is_target[env_ids] = 0.0
+  if hasattr(grasp, "is_target_height"):
+    grasp.is_target_height[env_ids] = 0.0
+  grasp.target_position[env_ids] = 0.0
+  grasp.target_arm[env_ids] = 0.0
+  grasp.need_waist[env_ids] = 0.0
+  grasp.extend_dist[env_ids] = 0.0
+  if hasattr(grasp, "is_reachable"):
+    grasp.is_reachable[env_ids] = 0.0
+  if hasattr(grasp, "target_pos_w"):
+    grasp.target_pos_w[env_ids] = 0.0
+
+
 def attractor_offset_w(
   env: ManagerBasedRlEnv,
   hier: HierarchicalSubgoalState,

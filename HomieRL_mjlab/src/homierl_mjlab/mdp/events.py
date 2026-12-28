@@ -222,6 +222,9 @@ def update_upper_body_pose_curriculum(
   are held at default.
   """
   del env_ids
+  # Stage3 ARM+ : EE IK owns arms; BODY BC sets ``_homie_body_arm_curriculum``.
+  if getattr(env, "_homie_body_arm_curriculum", None) is False:
+    return
   state = _get_state(env)
   if state is None:
     init_upper_body_curriculum(env, None, asset_cfg=asset_cfg)
@@ -403,9 +406,18 @@ def log_waist_pitch(
       )
   except Exception:  # noqa: BLE001
     pass
+  # G1 MJCF waist_pitch axis +Y: q<0 / act<0 ≈ 后仰, q>0 ≈ 前倾.
+  lean = "后仰" if q < -0.02 else ("前倾" if q > 0.02 else "直立")
+  twist_s = ""
+  try:
+    twist = env.command_manager.get_term("twist")
+    vx, vy, yaw = (float(x) for x in twist.vel_command_b[idx, :3].tolist())
+    twist_s = f" twist=({vx:+.2f},{vy:+.2f},{yaw:+.2f})"
+  except Exception:  # noqa: BLE001
+    pass
   print(
     f"[play] step={step} env={idx} "
-    f"waist_pitch={q:.4f} rad ({q * 57.2957795:.2f} deg) "
-    f"act_pitch={act_pitch:.4f}{ee_err}",
+    f"waist_pitch={q:.4f} rad ({q * 57.2957795:.2f} deg,{lean}) "
+    f"act_pitch={act_pitch:.4f}{twist_s}{ee_err}",
     flush=True,
   )

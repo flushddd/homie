@@ -382,17 +382,21 @@ def check_progressive_curriculum() -> dict[str, float]:
     prog.step(
       {
         "teacher_mse_collect": 0.5,
+        "actor_waist_pitch_upright_abs": 0.5,
         "mean_episode_length": 90.0,
         "reach_success_frac": 0.0,
         "clear_reach_success_frac": 0.0,
       }
     )
   assert prog.phase == PHASE_BODY
-  # Unlock arm.
+  # Unlock arm (include waist mean + dagger mix for new gates).
   for _ in range(4):
     prog.step(
       {
         "teacher_mse_collect": 0.01,
+        "actor_waist_pitch_upright_abs": 0.01,
+        "actor_waist_pitch_upright_mean": 0.0,
+        "body_dagger_mix": 1.0,
         "mean_episode_length": 90.0,
         "reach_success_frac": 0.1,
         "clear_reach_success_frac": 0.0,
@@ -404,6 +408,7 @@ def check_progressive_curriculum() -> dict[str, float]:
     prog.step(
       {
         "teacher_mse_collect": 0.01,
+        "actor_waist_pitch_upright_abs": 0.01,
         "mean_episode_length": 90.0,
         "reach_success_frac": 0.6,
         "clear_reach_success_frac": 0.1,

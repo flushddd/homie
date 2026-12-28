@@ -51,8 +51,8 @@ def main() -> int:
   print(
     "[oracle-play] remap 99->229 + slow DLS (crate OFF)\n"
     "  Expect: Remap phase-3 obs/act; Show container default OFF\n"
-    "  1) Stand → Enable waist target → drag XYZ\n"
-    "  2) Arm chase ON — palm tracks with play-grade IK\n"
+    "  Walk: Twist Enable → lin_vel_x (Arm chase stays OFF)\n"
+    "  Reach: Enable waist target → XYZ → then Arm chase ON\n"
     f"  argv: {argv}"
   )
 

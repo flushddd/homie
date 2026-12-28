@@ -876,7 +876,7 @@ def homie_g1_flat_env_cfg(
         ee.use_policy_delta = False
         ee.avoid_container = False
         ee.ee_error_clip = (0.025, 0.025, 0.025)
-        ee.max_joint_delta = 0.018
+        ee.max_joint_delta = 0.02
         ee.max_ik_solution_delta = 0.035
         ee.joint_target_blend = 0.08
         ee.ik_iterations = 3
@@ -884,12 +884,10 @@ def homie_g1_flat_env_cfg(
         ee.nullspace_gain = 0.05
         ee.retract_nullspace_boost = 0.5
         ee.avoid_xy_slow = 0.15
-        # Idle stand until user enables waist target / twist.
-        twist.rel_standing_envs = 1.0
-        twist.ranges.lin_vel_x = (0.0, 0.0)
-        twist.ranges.lin_vel_y = (0.0, 0.0)
-        twist.ranges.ang_vel_z = (0.0, 0.0)
-        twist.ranges.height = (0.0, 0.0)
+        # Keep twist ranges live so Viser velocity / height cmds work
+        # (old standing lock hid walk/height and made body play look OOD).
+        # Default command stays ~0 until the user moves twist sliders.
+        twist.rel_standing_envs = 0.0
         # Zero Phase-3-only obs trails so remapped weights see near-zeros
         # (sdf / clearance / ee_err / a[14:]). Layout stays 229.
         for group in cfg.observations.values():

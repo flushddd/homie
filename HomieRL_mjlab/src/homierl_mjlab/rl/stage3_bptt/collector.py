@@ -60,36 +60,100 @@ from homierl_mjlab.rl.stage3_bptt.rewards_stage3 import (
 )
 
 
-def _configure_grasp_reach(env_cfg) -> None:
+def _configure_grasp_phase2_waist(
+  env_cfg, cfg: Stage3BpttCfg, *, play: bool = False
+) -> None:
+  """Keep phase-2 waist sampling so teacher BC sees need_waist / extend_dist.
+
+  Phase-2 HIM was trained with ``enable_arm_reach=False`` (is_target=0),
+  waist_curriculum + is_waist≈50%, and XY targets that set need_waist when
+  beyond arm reach. Stage3 previously forced always-reach + palm inject,
+  which zeroed those signals and taught near-zero waist_pitch.
+  """
   grasp = env_cfg.commands.get("grasp")
-  if grasp is not None:
-    grasp.enable_arm_reach = True
-    grasp.init_reach_ratio = 1.0
-    grasp.mode_probs_start = (0.0, 0.0, 1.0)
-    grasp.mode_probs = (0.0, 0.0, 1.0)
-    grasp.init_bend_ratio = 1.0
+  if grasp is None:
+    return
+  # Play: leave registered play_env_cfg alone (oracle uses enable_arm_reach=True
+  # + Viser-owned grasp). Train: phase-2 waist-only labels for BODY BC.
+  if play:
+    return
+  grasp.enable_arm_reach = False
+  # Bend already learned in phase-2; keep reward scale fully on.
+  grasp.init_bend_ratio = 1.0
+  # Lock XY to the Stage3 arm side so need_waist matches the palm.
+  side = str(getattr(cfg, "arm_side", "right")).lower()
+  if side.startswith("l"):
+    grasp.pos_y = (0.02, 0.35)
+  else:
+    grasp.pos_y = (-0.35, -0.02)
+  # Unused while enable_arm_reach=False; leave phase-3 mode_probs alone.
 
 
-def _configure_curriculum(env_cfg, cfg: Stage3BpttCfg) -> None:
+def _configure_body_arm_curriculum(env_cfg, cfg: Stage3BpttCfg, *, play: bool) -> None:
+  """Phase-2 random arms during BODY BC (train only).
+
+  Phase-2 HIM was trained with ``upper_body_curriculum``; Stage3 previously
+  left arms PD-held at default via EE idle, so teacher waist labels never saw
+  raised arms — student then banana-bent when play/IK moved them.
+  """
+  if play or not bool(getattr(cfg, "body_arm_curriculum", True)):
+    return
+  from mjlab.managers.event_manager import EventTermCfg
+  from mjlab.managers.scene_entity_config import SceneEntityCfg
+
+  import homierl_mjlab.mdp as homie_mdp
+  from homierl_mjlab.robot.g1_constants import ARM_JOINT_NAMES
+
+  events = getattr(env_cfg, "events", None)
+  if events is None:
+    return
+  arm_cfg = SceneEntityCfg("robot", joint_names=ARM_JOINT_NAMES)
+  events["init_upper_curriculum"] = EventTermCfg(
+    func=homie_mdp.init_upper_body_curriculum,
+    mode="startup",
+    params={"asset_cfg": arm_cfg, "init_ratio": 1.0},
+  )
+  events["upper_body_curriculum"] = EventTermCfg(
+    func=homie_mdp.update_upper_body_pose_curriculum,
+    mode="step",
+    params={"asset_cfg": arm_cfg, "upper_interval": 50},
+  )
+  events["reset_upper_curriculum"] = EventTermCfg(
+    func=homie_mdp.reset_upper_body_curriculum,
+    mode="reset",
+    params={
+      "asset_cfg": arm_cfg,
+      "reward_name": "tracking_x_vel",
+      "threshold_frac": 0.8,
+      "ratio_step": 0.0,
+    },
+  )
+
+
+def _configure_curriculum(
+  env_cfg, cfg: Stage3BpttCfg, *, play: bool = False
+) -> None:
   """A / auto-start: no crate. B: crate mix. Auto later raises presence live."""
-  _configure_grasp_reach(env_cfg)
+  _configure_grasp_phase2_waist(env_cfg, cfg, play=play)
+  _configure_body_arm_curriculum(env_cfg, cfg, play=play)
   cont = env_cfg.commands.get("container")
   if cont is None:
     return
   auto = bool(getattr(cfg, "curriculum_auto", False))
   cur = str(cfg.curriculum).upper()
+  # Phase-2 grasp has no is_target; gate crates on need_waist / low-z instead.
   if auto or cur == "A":
     cont.presence_prob = 0.0
     cont.debug_vis = False
     # Still wire crate flags so live presence bumps work when auto advances.
     if auto:
-      cont.presence_requires_reach = True
+      cont.presence_requires_reach = False
       cont.presence_requires_need_waist = True
       cont.presence_also_on_low_z = True
       cont.relocate_grasp_when_present = bool(cfg.relocate_grasp_when_present)
     return
   cont.presence_prob = float(cfg.curriculum_b_presence_prob)
-  cont.presence_requires_reach = True
+  cont.presence_requires_reach = False
   cont.presence_requires_need_waist = True
   cont.presence_also_on_low_z = True
   cont.relocate_grasp_when_present = bool(cfg.relocate_grasp_when_present)
@@ -145,6 +209,20 @@ def normalize_teacher_actions(
   return actions.clamp(-c, c)
 
 
+def apply_teacher_waist(
+  a_body: torch.Tensor,
+  teacher_body: torch.Tensor,
+  *,
+  enabled: bool = True,
+) -> torch.Tensor:
+  """Replace LOCO waist dims 12:14 with teacher (legs-only student body)."""
+  if not enabled or a_body.shape[-1] < 14 or teacher_body.shape[-1] < 14:
+    return a_body
+  out = a_body.clone()
+  out[..., 12:14] = teacher_body[..., 12:14]
+  return out
+
+
 def safe_exec_body(
   a_body: torch.Tensor,
   teacher_body: torch.Tensor,
@@ -152,6 +230,8 @@ def safe_exec_body(
   mix: float,
   trust: float,
   max_norm: float = 0.0,
+  waist_trust: float | None = None,
+  waist_use_teacher: bool = False,
 ) -> torch.Tensor:
   """Blend actor body into teacher (same raw HIM space), then trust-region.
 
@@ -161,6 +241,14 @@ def safe_exec_body(
     exec = teacher + clip(blend(actor, teacher) - teacher, ±trust)
 
   ``mix=0`` → pure teacher. ``mix=1`` + ``trust>0`` → actor stays near teacher.
+
+  ``waist_trust`` (if set) applies a tighter clamp on LOCO waist dims 12:13
+  (roll/pitch). MJCF ``waist_pitch`` axis +Y: **negative ≈ 后仰**, positive ≈
+  前倾 — early-frozen students often park a negative pitch residual inside the
+  full-body trust band and look banana-bent while still "within trust".
+
+  ``waist_use_teacher``: after blend/trust, force dims 12:14 to teacher (legs
+  may deviate; waist always phase-2).
   """
   mix = float(max(0.0, min(1.0, mix)))
   if mix <= 1e-8:
@@ -172,8 +260,19 @@ def safe_exec_body(
   blended = (1.0 - mix) * teacher_body + mix * a
   trust = float(trust)
   if trust <= 1e-8:
-    return blended
-  return teacher_body + (blended - teacher_body).clamp(-trust, trust)
+    out = blended
+  else:
+    delta = (blended - teacher_body).clamp(-trust, trust)
+    wt = trust if waist_trust is None else float(waist_trust)
+    if (
+      wt + 1e-8 < trust
+      and delta.shape[-1] >= 14
+      and not waist_use_teacher
+    ):
+      delta = delta.clone()
+      delta[..., 12:14] = (blended - teacher_body)[..., 12:14].clamp(-wt, wt)
+    out = teacher_body + delta
+  return apply_teacher_waist(out, teacher_body, enabled=waist_use_teacher)
 
 
 def _scalarize_log_val(v) -> float:
@@ -206,6 +305,7 @@ class Stage3SimCollector:
     ee_mode: Literal["attractor", "actor"] = "attractor",
     actor: Stage3Actor | None = None,
     play: bool = False,
+    env_spacing: float | None = None,
   ):
     self.cfg = cfg
     self.device = torch.device(cfg.device)
@@ -218,8 +318,10 @@ class Stage3SimCollector:
       "Mjlab-Homie-Flat-Unitree-G1-Phase3", play=self.play
     )
     env_cfg.scene.num_envs = int(num_envs)
+    if env_spacing is not None:
+      env_cfg.scene.env_spacing = float(env_spacing)
     env_cfg.seed = int(cfg.seed)
-    _configure_curriculum(env_cfg, cfg)
+    _configure_curriculum(env_cfg, cfg, play=self.play)
     self.control_mode = str(
       getattr(cfg, "control_mode", "body_ee_palm_delta")
     )
@@ -233,14 +335,13 @@ class Stage3SimCollector:
       if auto or str(cfg.curriculum).upper() == "A"
       else float(cfg.curriculum_b_presence_prob)
     )
-    if self.play:
-      ee = env_cfg.actions.get("ee_residual") if hasattr(env_cfg, "actions") else None
-      if ee is not None:
+    ee = env_cfg.actions.get("ee_residual") if hasattr(env_cfg, "actions") else None
+    if ee is not None and (self.hierarchical or self.body_ee):
+      # Loco/BC owns joint_pos; residual Δp off (DLS only if play arm-chase).
+      ee.use_policy_delta = False
+      ee.avoid_container = False
+      if self.play:
         ee.require_play_arm_chase = True
-        if self.hierarchical or self.body_ee:
-          # Subgoal injected into grasp; residual stays 0 (no double EE).
-          ee.use_policy_delta = False
-          ee.avoid_container = False
 
     raw_env = ManagerBasedRlEnv(cfg=env_cfg, device=str(self.device))
     self.vec = RslRlVecEnvWrapper(raw_env)
@@ -348,9 +449,18 @@ class Stage3SimCollector:
       self.palm_state.ensure_all(self.env, arm_left=self.arm_left)
     else:
       self.hier.ensure_all(self.env, arm_left=self.arm_left)
+    # Sync BODY arm-curriculum flag with initial lock state.
+    self.set_arm_unlocked(self.arm_unlocked)
 
   def set_arm_unlocked(self, unlocked: bool) -> None:
     self.arm_unlocked = bool(unlocked)
+    # BODY: random-arm curriculum owns idle arms. ARM+: IK owns arms.
+    use_curr = (
+      (not self.arm_unlocked)
+      and bool(getattr(self.cfg, "body_arm_curriculum", True))
+      and (not self.play)
+    )
+    self.env._homie_body_arm_curriculum = use_curr
 
   def set_presence_prob(self, prob: float) -> None:
     """Live-update container presence (progressive curriculum)."""
@@ -378,10 +488,43 @@ class Stage3SimCollector:
     return 500.0
 
   def _force_reach_flags(self) -> None:
+    """Play/diagnose helper: force waist+reach flags (not used in train collect).
+
+    Train keeps phase-2 ``is_waist`` / ``is_target`` from grasp resampling.
+    """
     grasp = self.env.command_manager.get_term("grasp")
     grasp.is_target[:] = 1.0
     grasp.is_waist[:] = 1.0
     grasp.waist_on = True
+
+  def _sync_true_goal_from_grasp(self) -> None:
+    """Refresh cached true goal from env grasp (phase-2 resampled targets)."""
+    grasp = self.env.command_manager.get_term("grasp")
+    if self.body_ee:
+      self.palm_state.p_goal_w = grasp.target_pos_w.detach().clone()
+    elif self.hierarchical:
+      self.hier.p_goal_w = grasp.target_pos_w.detach().clone()
+
+  def _expose_true_goal_for_teacher(self) -> None:
+    """Restore true ``p_goal`` on waist-active envs after ARM ``p_sub`` inject.
+
+    Only touch ``is_waist>0`` rows. Injecting into idle envs rewrites
+    ``target_position`` while ``is_waist=0`` — phase-2/oracle never do that
+    (idle grasp trail is all zeros) and it poisons BODY BC labels.
+    """
+    try:
+      grasp = self.env.command_manager.get_term("grasp")
+      active = (grasp.is_waist.squeeze(-1) > 0.5).nonzero(as_tuple=False).flatten()
+    except Exception:  # noqa: BLE001
+      active = torch.arange(self.env.num_envs, device=self.device)
+    if active.numel() == 0:
+      return
+    if self.body_ee:
+      inject_subgoal_into_grasp(
+        self.env, self.palm_state.p_goal_w, env_ids=active
+      )
+    elif self.hierarchical:
+      inject_subgoal_into_grasp(self.env, self.hier.p_goal_w, env_ids=active)
 
   def _sdf_clr(self) -> tuple[torch.Tensor, torch.Tensor]:
     try:
@@ -561,9 +704,10 @@ class Stage3SimCollector:
     return u
 
   def collect(self, replay: EpisodeReplay, num_steps: int) -> dict[str, float]:
-    self._force_reach_flags()
+    # Do not force is_waist/is_target — keep phase-2 grasp resampling.
     if self.body_ee:
       self.palm_state.ensure_all(self.env, arm_left=self.arm_left)
+      self._sync_true_goal_from_grasp()
     else:
       self.hier.ensure_all(self.env, arm_left=self.arm_left)
     obs_td = self.vec.get_observations()
@@ -578,6 +722,15 @@ class Stage3SimCollector:
     teacher_mse_sum = 0.0
     body_norm_sum = 0.0
     ee_norm_sum = 0.0
+    need_waist_sum = 0.0
+    extend_dist_sum = 0.0
+    is_waist_sum = 0.0
+    teacher_waist_pitch_sum = 0.0
+    teacher_waist_pitch_upright_sum = 0.0
+    actor_waist_pitch_upright_sum = 0.0
+    actor_waist_pitch_upright_abs_sum = 0.0
+    upright_count = 0.0
+    actor_upright_count = 0.0
     term_sums: dict[str, float] = {}
     ep_logs: list[dict] = []
     finished_ep_lens: list[float] = []
@@ -585,63 +738,150 @@ class Stage3SimCollector:
     for _step_i in range(int(num_steps)):
       state = pack_robot_state(self.env, arm_left=self.arm_left)
       _, geom = goal_geom_from_env(self.env)
-      goal = self._true_goal_base()
 
       teacher_body = torch.zeros(n, self.body_dim, device=self.device)
       packed_a = torch.zeros(n, self.actor_out_dim, device=self.device)
 
       if self.body_ee:
-        # EE (and provisional body) from pre-inject obs; p_sub uses a_ee only.
-        a_body, a_ee = self._actor_body_ee()
-        if not self.arm_unlocked:
-          # Body-only phase: hold grasp on current palm (no EE chase).
-          a_ee = torch.zeros(n, 3, device=self.device)
-          from homierl_mjlab.rl.stage3_bptt.hierarchical import palm_pos_world
+        from homierl_mjlab.rl.stage3_bptt.hierarchical import palm_pos_world
 
+        # BODY: grasp stays phase-2 resampled (need_waist / extend_dist).
+        # ARM: IK chases p_sub, then restore true p_goal for teacher/BC.
+        if not self.arm_unlocked:
+          self._sync_true_goal_from_grasp()
+          a_ee = torch.zeros(n, 3, device=self.device)
           p_sub = palm_pos_world(self.env, arm_left=self.arm_left)
           self.palm_state.p_sub_w = p_sub.clone()
           self.palm_state.last_delta_b.zero_()
+          # Do NOT inject/expose here. GraspCommandTerm already owns targets;
+          # inject rewrites body XYZ on is_waist=0 → OOD BC (same bug as play).
+          # Temporary idle mix for loco BC only — always restore after query.
+          idle_frac = float(getattr(self.cfg, "body_bc_idle_frac", 0.0))
+          idle_ids = torch.zeros(0, device=self.device, dtype=torch.long)
+          idle_snap: dict = {}
+          if idle_frac > 0.0:
+            from homierl_mjlab.rl.stage3_bptt.hierarchical import (
+              clear_grasp_idle_for_loco,
+              restore_grasp_rows,
+              snapshot_grasp_rows,
+            )
+
+            idle_ids = (
+              torch.rand(n, device=self.device) < idle_frac
+            ).nonzero(as_tuple=False).flatten()
+            if idle_ids.numel() > 0:
+              idle_snap = snapshot_grasp_rows(self.env, idle_ids)
+              clear_grasp_idle_for_loco(self.env, idle_ids)
         else:
+          idle_ids = torch.zeros(0, device=self.device, dtype=torch.long)
+          idle_snap = {}
+          _, a_ee = self._actor_body_ee()
           p_sub = self.palm_state.apply_palm_delta_base(
             self.env,
             a_ee,
             arm_left=self.arm_left,
             rate_m=self.cfg.subgoal_rate_limit_m,
           )
-        inject_subgoal_into_grasp(self.env, p_sub)
-        # Teacher + student share the same post-inject one-step frame, then both
-        # advance a 6-frame stack (HIM act_inference vs student body_net hist).
-        obs_td = self.vec.get_observations()
-        loco_step = flat_him_actor_obs(obs_td)
-        if self._loco_hist is not None:
-          loco_hist = self._advance_loco_hist(loco_step)
-          self._last_loco_obs = loco_hist.detach()
-        with torch.inference_mode():
-          full_teacher = self.policy(obs_td)
+          # Restore true goal on waist envs before loco teacher / body_net.
+          self._expose_true_goal_for_teacher()
+
+        goal = self._true_goal_base()
+        # Teacher + student share the same loco frame (phase-2 grasp distro).
+        # Capture upright mask WHILE idle clear is active (before restore).
+        upright_at_query: torch.Tensor | None = None
+        try:
+          obs_td = self.vec.get_observations()
+          loco_step = flat_him_actor_obs(obs_td)
+          if self._loco_hist is not None:
+            loco_hist = self._advance_loco_hist(loco_step)
+            self._last_loco_obs = loco_hist.detach()
+          with torch.inference_mode():
+            full_teacher = self.policy(obs_td)
+          try:
+            g = self.env.command_manager.get_term("grasp")
+            upright_at_query = g.is_waist.squeeze(-1) < 0.5
+          except Exception:  # noqa: BLE001
+            upright_at_query = None
+        finally:
+          # Undo temporary idle clear so waist curriculum survives to next step.
+          if idle_ids.numel() > 0 and idle_snap:
+            from homierl_mjlab.rl.stage3_bptt.hierarchical import (
+              restore_grasp_rows,
+            )
+
+            restore_grasp_rows(self.env, idle_ids, idle_snap)
         # Same space as phase-1/2: raw HIM mean, ±clip_actions (default 100).
         full_teacher = normalize_teacher_actions(
           full_teacher,
           mode=str(getattr(self.cfg, "teacher_action_norm", "none")),
           clip=float(getattr(self.cfg, "teacher_action_clip", 100.0)),
         )
-        teacher_body = full_teacher[..., : self.body_dim].detach()
-        if self.ee_mode != "actor" or self.actor is None:
-          a_body = teacher_body.clone()
-        elif self.actor is not None and getattr(self.actor, "body_net", None) is not None:
+        # Raw teacher for sim exec (may banana under raised arms — keeps balance).
+        teacher_exec = full_teacher[..., : self.body_dim].detach()
+        # BC labels: optionally zero waist when not bending so student stands
+        # upright; exec still uses teacher_exec.
+        teacher_body = teacher_exec
+        if bool(getattr(self.cfg, "body_bc_zero_waist_when_upright", False)):
+          try:
+            # Must use pre-restore mask: after restore, idle rows look waist-on
+            # again and would skip zeroing despite idle loco/teacher query.
+            if upright_at_query is None:
+              g = self.env.command_manager.get_term("grasp")
+              upright_at_query = g.is_waist.squeeze(-1) < 0.5
+            upright = upright_at_query
+            if bool(upright.any()) and teacher_exec.shape[-1] >= 14:
+              teacher_body = teacher_exec.clone()
+              teacher_body[upright, 12:14] = 0.0
+          except Exception:  # noqa: BLE001
+            pass
+        if (
+          self.ee_mode == "actor"
+          and self.actor is not None
+          and getattr(self.actor, "body_net", None) is not None
+          and self._last_loco_obs is not None
+        ):
           with torch.no_grad():
             a_body = self.actor._clip_body(
               self.actor.body_net(self._last_loco_obs)
             )
+        else:
+          a_body = teacher_exec.clone()
+        waist_from_teacher = bool(
+          getattr(self.cfg, "body_waist_use_teacher", False)
+        )
+        # Legs-only student: waist always phase-2 teacher (exec + logged a_body).
+        a_body = apply_teacher_waist(
+          a_body, teacher_exec, enabled=waist_from_teacher
+        )
+        if not self.arm_unlocked:
+          a_ee = torch.zeros(n, 3, device=self.device)
         packed_a = torch.cat((a_body, a_ee), dim=-1)
         # Sim exec: never apply raw a_body. Normalized teacher (+ trust-region)
         # keeps feet on the ground; packed_a still stores actor for BC / critic.
-        if self.ee_mode != "actor" or self.actor is None:
-          raise RuntimeError(
-        "Student-only execution requires ee_mode='actor' and a loaded actor. "
-        "Teacher fallback has been disabled."
-          )
-
-        exec_body = a_body
+        # BODY phase (arm locked): mix=body_exec_mix (default 0 → pure teacher).
+        # ARM/BOX: mix=1 but still clipped to ±body_trust_region around teacher.
+        pure_teacher = (not self.arm_unlocked) and bool(
+          getattr(self.cfg, "body_exec_teacher", True)
+        )
+        mix = (
+          float(getattr(self.cfg, "body_exec_mix", 0.0))
+          if pure_teacher
+          else 1.0
+        )
+        _wt = getattr(self.cfg, "body_waist_trust_region", None)
+        exec_body = safe_exec_body(
+          a_body,
+          teacher_exec,
+          mix=mix,
+          trust=float(getattr(self.cfg, "body_trust_region", 0.20)),
+          max_norm=float(getattr(self.cfg, "body_max_norm", 0.0)),
+          waist_trust=(
+            None
+            if _wt is None or float(_wt) < 0.0
+            else float(_wt)
+          ),
+          waist_use_teacher=waist_from_teacher,
+        )
         act = full_teacher.clone()
         act[:, : self.body_dim] = exec_body
         # Env policy action is 14-D (IK residual off). Only pad if the env
@@ -656,6 +896,29 @@ class Stage3SimCollector:
         elif act.shape[-1] > env_act:
           act = act[:, :env_act]
         smooth_a = packed_a
+        try:
+          grasp = self.env.command_manager.get_term("grasp")
+          # True-goal view (before ARM p_sub inject).
+          need_waist_sum += float(grasp.need_waist.float().mean().item())
+          extend_dist_sum += float(grasp.extend_dist.float().mean().item())
+          is_waist_sum += float(grasp.is_waist.float().mean().item())
+          if teacher_body.shape[-1] > 13:
+            wp = teacher_body[:, 13]
+            teacher_waist_pitch_sum += float(wp.mean().item())
+            upright = grasp.is_waist.squeeze(-1) < 0.5
+            if bool(upright.any()):
+              teacher_waist_pitch_upright_sum += float(wp[upright].mean().item())
+              upright_count += 1.0
+              if a_body.shape[-1] > 13:
+                aw = a_body[upright, 13]
+                actor_waist_pitch_upright_sum += float(aw.mean().item())
+                actor_waist_pitch_upright_abs_sum += float(aw.abs().mean().item())
+                actor_upright_count += 1.0
+        except Exception:  # noqa: BLE001
+          pass
+        # ARM: after teacher/BC, inject p_sub so DLS IK chases the subgoal.
+        if self.arm_unlocked:
+          inject_subgoal_into_grasp(self.env, p_sub)
       else:
         high_a = self._high_level_action_legacy()
         if self.hierarchical:
@@ -688,9 +951,9 @@ class Stage3SimCollector:
           act = act[:, :env_act]
         packed_a = high_a
         smooth_a = high_a
+        goal = self._true_goal_base()
 
       obs_td, ppo_rew, dones, extras = self.vec.step(act)
-      self._force_reach_flags()
       control = self._applied_joint_targets()
       next_state = pack_robot_state(self.env, arm_left=self.arm_left)
 
@@ -841,7 +1104,7 @@ class Stage3SimCollector:
       "presence_prob": float(self._presence_prob),
       "w_loco": float(getattr(self.cfg, "w_loco", 1.0)),
       "body_exec_teacher": (
-        0.0
+        1.0
         if (
           self.body_ee
           and (not self.arm_unlocked)
@@ -850,7 +1113,7 @@ class Stage3SimCollector:
         else 0.0
       ),
       "body_exec_mix": float(
-        getattr(self.cfg, "body_exec_mix", 1.0)
+        getattr(self.cfg, "body_exec_mix", 0.0)
         if (
           self.body_ee
           and (not self.arm_unlocked)
@@ -866,6 +1129,28 @@ class Stage3SimCollector:
       out["teacher_mse_collect"] = teacher_mse_sum / denom
       out["actor_body_norm"] = body_norm_sum / denom
       out["actor_ee_norm"] = ee_norm_sum / denom
+      out["grasp_need_waist_frac"] = need_waist_sum / denom
+      out["grasp_extend_dist_mean"] = extend_dist_sum / denom
+      out["grasp_is_waist_frac"] = is_waist_sum / denom
+      out["teacher_waist_pitch_mean"] = teacher_waist_pitch_sum / denom
+      out["teacher_waist_pitch_upright_mean"] = (
+        teacher_waist_pitch_upright_sum / upright_count
+        if upright_count > 0
+        else float("nan")
+      )
+      out["actor_waist_pitch_upright_mean"] = (
+        actor_waist_pitch_upright_sum / actor_upright_count
+        if actor_upright_count > 0
+        else float("nan")
+      )
+      out["actor_waist_pitch_upright_abs"] = (
+        actor_waist_pitch_upright_abs_sum / actor_upright_count
+        if actor_upright_count > 0
+        else float("nan")
+      )
+      out["body_arm_curriculum"] = (
+        1.0 if bool(getattr(self.env, "_homie_body_arm_curriculum", False)) else 0.0
+      )
     for k, v in term_sums.items():
       out[k] = v / denom
     if finished_ep_lens:

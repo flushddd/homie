@@ -58,9 +58,20 @@ def _tb_log(writer: SummaryWriter, it: int, logs: dict[str, float], *, collect_s
     ("teacher_mse_collect", "Train/teacher_mse_collect"),
     ("actor_body_norm", "Train/actor_body_norm"),
     ("actor_ee_norm", "Train/actor_ee_norm"),
+    ("grasp_need_waist_frac", "Train/grasp_need_waist_frac"),
+    ("grasp_extend_dist_mean", "Train/grasp_extend_dist_mean"),
+    ("grasp_is_waist_frac", "Train/grasp_is_waist_frac"),
+    ("actor_waist_pitch_upright_mean", "Train/actor_waist_pitch_upright_mean"),
+    ("actor_waist_pitch_upright_abs", "Train/actor_waist_pitch_upright_abs"),
+    ("pred_waist_pitch_upright_mean", "Train/pred_waist_pitch_upright_mean"),
+    ("pred_waist_pitch_upright_abs", "Train/pred_waist_pitch_upright_abs"),
+    ("upright_waist_abs_loss", "Loss/upright_waist_abs"),
     ("w_loco", "Train/w_loco"),
     ("body_exec_teacher", "Train/body_exec_teacher"),
     ("body_exec_mix", "Train/body_exec_mix"),
+    ("body_dagger_mix", "Train/body_dagger_mix"),
+    ("body_bc_waist_weight", "Train/body_bc_waist_weight"),
+    ("body_frozen", "Train/body_frozen"),
     ("body_trust_region", "Train/body_trust_region"),
     ("real/ppo_loco", "RewardReal/ppo_loco"),
     ("real/w_loco", "RewardReal/w_loco"),
@@ -72,6 +83,10 @@ def _tb_log(writer: SummaryWriter, it: int, logs: dict[str, float], *, collect_s
     ("curr_reach_ema", "Curriculum/reach_ema"),
     ("curr_clear_reach_ema", "Curriculum/clear_reach_ema"),
     ("curr_teacher_mse_ema", "Curriculum/teacher_mse_ema"),
+    ("curr_upright_waist_abs_ema", "Curriculum/upright_waist_abs_ema"),
+    ("curr_upright_waist_mean_ema", "Curriculum/upright_waist_mean_ema"),
+    ("curr_dagger_mix", "Curriculum/dagger_mix"),
+    ("curr_hold_ok", "Curriculum/hold_ok"),
     ("curr_ep_len_ema", "Curriculum/ep_len_ema"),
   )
   for src, dst in mapping:
@@ -163,7 +178,20 @@ def _parse() -> argparse.Namespace:
     "--w-teacher",
     type=float,
     default=None,
-    help="MSE weight for frozen phase-2 teacher on a_body (default cfg 2.0).",
+    help="MSE weight for frozen phase-2 teacher on a_body (default cfg 5.0).",
+  )
+  p.add_argument(
+    "--body-phase-bc-only",
+    dest="body_phase_bc_only",
+    action="store_true",
+    default=None,
+    help="While arm locked: actor trains only teacher BC (default on).",
+  )
+  p.add_argument(
+    "--no-body-phase-bc-only",
+    dest="body_phase_bc_only",
+    action="store_false",
+    help="Allow imag BPTT on body head during BODY (not recommended).",
   )
   p.add_argument(
     "--w-loco",
@@ -246,6 +274,7 @@ def _print_iter_log(
     ("teacher_mse_collect", "Teacher MSE (collect)"),
     ("actor_body_norm", "Actor body norm"),
     ("actor_ee_norm", "Actor EE norm"),
+    ("actor_waist_pitch_upright_abs", "Actor upright |waist_pitch|"),
     ("body_exec_teacher", "Body exec teacher"),
     ("body_exec_mix", "Body exec mix"),
     ("body_trust_region", "Body trust region"),
@@ -254,6 +283,7 @@ def _print_iter_log(
     ("curr_presence_prob", "Presence prob"),
     ("curr_reach_ema", "Reach EMA"),
     ("curr_clear_reach_ema", "Clear-reach EMA"),
+    ("curr_upright_waist_abs_ema", "Upright |waist| EMA"),
   ]
   for key, label in core:
     if key in logs:
@@ -412,7 +442,37 @@ def _apply_start_phase(prog, start: str) -> None:
 def _sync_curriculum(prog, collector, trainer) -> None:
   collector.set_arm_unlocked(prog.arm_unlocked)
   collector.set_presence_prob(prog.presence_prob)
-  trainer.arm_unlocked = bool(prog.arm_unlocked)
+  # Freezes body_net when unlock + freeze_body_after_unlock (see trainer).
+  trainer.set_arm_unlocked(bool(prog.arm_unlocked))
+
+
+def _sync_body_dagger_mix(prog, collector, cfg) -> float:
+  """DAgger-lite: ramp body_exec_mix once BC mse is low (BODY only).
+
+  Ramp counts iters **since** mse dropped below ``body_dagger_start_mse``,
+  not total BODY iters (old alpha=phase_iters/ramp hit mix_max too early
+  while mse was still high, then stayed flat at a tiny mix_max).
+  """
+  if prog is None or bool(prog.arm_unlocked):
+    return float(getattr(collector.cfg, "body_exec_mix", 0.0))
+  mix_max = float(getattr(cfg, "body_dagger_mix_max", 0.0))
+  if mix_max <= 1e-8:
+    collector.cfg.body_exec_mix = 0.0
+    setattr(prog, "_dagger_ramp_count", 0)
+    return 0.0
+  mse = float(getattr(prog, "teacher_mse_ema", 1e9))
+  start = float(getattr(cfg, "body_dagger_start_mse", 0.25))
+  if mse > start:
+    collector.cfg.body_exec_mix = 0.0
+    setattr(prog, "_dagger_ramp_count", 0)
+    return 0.0
+  ramp = max(1, int(getattr(cfg, "body_dagger_ramp_iters", 200)))
+  count = int(getattr(prog, "_dagger_ramp_count", 0)) + 1
+  setattr(prog, "_dagger_ramp_count", count)
+  alpha = min(1.0, float(count) / float(ramp))
+  mix = mix_max * alpha
+  collector.cfg.body_exec_mix = mix
+  return mix
 
 
 def run_real(args: argparse.Namespace) -> int:
@@ -468,6 +528,8 @@ def run_real(args: argparse.Namespace) -> int:
     cfg.body_trust_region = float(args.body_trust_region)
   if args.body_exec_mix is not None:
     cfg.body_exec_mix = float(args.body_exec_mix)
+  if args.body_phase_bc_only is not None:
+    cfg.body_phase_bc_only = bool(args.body_phase_bc_only)
   print(
     f"[stage3_bptt] num_envs={n_envs} replay_capacity={cfg.replay_capacity} "
     f"(~{cfg.replay_capacity // n_envs} steps/env) "
@@ -479,8 +541,16 @@ def run_real(args: argparse.Namespace) -> int:
       f"w_teacher={cfg.w_teacher} w_loco={cfg.w_loco} "
       f"body_exec_teacher={cfg.body_exec_teacher} "
       f"body_exec_mix={cfg.body_exec_mix} "
-      f"body_trust_region={cfg.body_trust_region} — FRESH log/replay "
-      "(Phase-1/2 PPO rewards blended; trust-region stops takeoff)."
+      f"body_trust_region={cfg.body_trust_region} "
+      f"waist_trust={cfg.body_waist_trust_region} "
+      f"waist_use_teacher={cfg.body_waist_use_teacher} "
+      f"waist_bc_w={cfg.body_bc_waist_weight} "
+      f"body_phase_bc_only={cfg.body_phase_bc_only} "
+      f"body_phase_actor_updates={cfg.body_phase_actor_updates} "
+      f"idle_frac={cfg.body_bc_idle_frac} "
+      f"dagger_max={cfg.body_dagger_mix_max} "
+      f"freeze_delay={cfg.freeze_body_delay_iters} — FRESH log/replay "
+      "(BODY=teacher BC only; imag BPTT after arm unlock)."
     )
   print(f"[INFO] Logging experiment in directory: {log_dir}")
   writer = SummaryWriter(log_dir=str(log_dir), flush_secs=10)
@@ -532,14 +602,16 @@ def run_real(args: argparse.Namespace) -> int:
       f"[stage3_bptt] progressive phase={prog.phase_name} "
       f"arm_unlocked={prog.arm_unlocked} presence={prog.presence_prob:.2f} "
       f"max_ep_len≈{prog.max_ep_len:.0f} | gates: "
-      f"body(mse≤{prog.teacher_mse_max}, ep≥{prog.ep_len_frac_min:.0%}, "
+      f"body(mse≤{prog.teacher_mse_max}, |wp|≤{prog.upright_waist_abs_max}, "
+      f"wp_mean≥{prog.upright_waist_mean_min}, dagger≥{prog.dagger_mix_min:.2f}, "
+      f"ep≥{prog.ep_len_frac_min:.0%}, "
       f"≥{prog.body_min_iters}it) → "
       f"arm(reach≥{prog.reach_unlock_box}, ≥{prog.arm_min_iters}it) → "
       f"box(clear≥{prog.clear_reach_bump}, +{prog.presence_step}→{prog.presence_max})"
     )
   else:
     collector.set_arm_unlocked(True)
-    trainer.arm_unlocked = True
+    trainer.set_arm_unlocked(True)
 
   print(
     f"[stage3_bptt] ee_mode={collector.ee_mode} "
@@ -594,9 +666,20 @@ def run_real(args: argparse.Namespace) -> int:
     merged = {**clogs, **tlogs}
     if prog is not None:
       before = prog.phase_name, prog.presence_prob
+      # Dagger mix before curriculum step so unlock sees current mix.
+      merged["body_dagger_mix"] = _sync_body_dagger_mix(prog, collector, cfg)
+      merged["body_exec_mix"] = float(
+        getattr(collector.cfg, "body_exec_mix", 0.0)
+      )
       clog_status = prog.step(merged)
       merged.update(clog_status)
       _sync_curriculum(prog, collector, trainer)
+      if trainer.tick_body_freeze():
+        print(
+          f"[curriculum] iter={it} body_net FROZEN after "
+          f"{getattr(cfg, 'freeze_body_delay_iters', 0)} ARM iters"
+        )
+        _save_ckpt(f"body_frozen_iter{it}")
       for ev in prog.events:
         print(f"[curriculum] iter={it} {ev}")
       after = prog.phase_name, prog.presence_prob

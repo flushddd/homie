@@ -29,6 +29,14 @@ class ProgressiveCurriculum:
   body_min_iters: int = 30
   body_hold_iters: int = 5
   teacher_mse_max: float = 0.08
+  # Mean |student waist_pitch| on upright collect rows (neg pitch = 后仰).
+  upright_waist_abs_max: float = 0.02
+  # Unlock rejected while upright waist mean < this (后仰 bias).
+  upright_waist_mean_min: float = -0.005
+  # Require dagger mix ≥ this (absolute) before BODY→ARM.
+  dagger_mix_min: float = 0.0
+  # When body_waist_use_teacher: waist is not student-owned — skip waist gates.
+  skip_waist_gates: bool = False
   ep_len_frac_min: float = 0.8  # vs max episode length (policy steps)
   # ARM → BOX
   arm_min_iters: int = 40
@@ -53,17 +61,30 @@ class ProgressiveCurriculum:
   reach_ema: float = 0.0
   clear_reach_ema: float = 0.0
   teacher_mse_ema: float = 1.0
+  upright_waist_abs_ema: float = 1.0
+  upright_waist_mean_ema: float = 0.0
   ep_len_ema: float = 0.0
+  last_dagger_mix: float = 0.0
   _ema_inited: bool = False
   events: list[str] = field(default_factory=list)
 
   @classmethod
   def from_cfg(cls, cfg) -> ProgressiveCurriculum:
+    mix_max = float(getattr(cfg, "body_dagger_mix_max", 0.0))
+    unlock_frac = float(getattr(cfg, "body_dagger_unlock_frac", 0.9))
     return cls(
       ema_beta=float(getattr(cfg, "curr_ema_beta", 0.9)),
       body_min_iters=int(getattr(cfg, "curr_body_min_iters", 30)),
       body_hold_iters=int(getattr(cfg, "curr_body_hold_iters", 5)),
       teacher_mse_max=float(getattr(cfg, "curr_teacher_mse_max", 0.08)),
+      upright_waist_abs_max=float(
+        getattr(cfg, "curr_upright_waist_abs_max", 0.08)
+      ),
+      upright_waist_mean_min=float(
+        getattr(cfg, "curr_upright_waist_mean_min", -0.05)
+      ),
+      dagger_mix_min=float(mix_max * unlock_frac) if mix_max > 0.0 else 0.0,
+      skip_waist_gates=bool(getattr(cfg, "body_waist_use_teacher", False)),
       ep_len_frac_min=float(getattr(cfg, "curr_ep_len_frac_min", 0.8)),
       arm_min_iters=int(getattr(cfg, "curr_arm_min_iters", 40)),
       arm_hold_iters=int(getattr(cfg, "curr_arm_hold_iters", 5)),
@@ -97,11 +118,25 @@ class ProgressiveCurriculum:
     clear = float(logs.get("clear_reach_success_frac", 0.0))
     tmse = float(logs.get("teacher_mse_collect", logs.get("teacher_mse", 1.0)))
     ep_len = float(logs.get("mean_episode_length", 0.0))
+    uw = float(logs.get("actor_waist_pitch_upright_abs", float("nan")))
+    uw_m = float(
+      logs.get(
+        "actor_waist_pitch_upright_mean",
+        logs.get("pred_waist_pitch_upright_mean", float("nan")),
+      )
+    )
+    mix = float(logs.get("body_dagger_mix", logs.get("body_exec_mix", float("nan"))))
     if tmse != tmse:
       tmse = self.teacher_mse_ema
     self.reach_ema = self._ema(self.reach_ema, reach)
     self.clear_reach_ema = self._ema(self.clear_reach_ema, clear)
     self.teacher_mse_ema = self._ema(self.teacher_mse_ema, tmse)
+    if uw == uw:  # finite
+      self.upright_waist_abs_ema = self._ema(self.upright_waist_abs_ema, uw)
+    if uw_m == uw_m:
+      self.upright_waist_mean_ema = self._ema(self.upright_waist_mean_ema, uw_m)
+    if mix == mix:
+      self.last_dagger_mix = mix
     if ep_len > 0.0:
       self.ep_len_ema = self._ema(self.ep_len_ema, ep_len)
     self._ema_inited = True
@@ -127,10 +162,21 @@ class ProgressiveCurriculum:
     if self.max_ep_len > 1.0 and self.ep_len_ema > 0.0:
       ep_ok = self.ep_len_ema >= self.ep_len_frac_min * self.max_ep_len
     mse_ok = self.teacher_mse_ema <= self.teacher_mse_max
+    if self.skip_waist_gates:
+      waist_ok = True
+      waist_sign_ok = True
+    else:
+      waist_ok = self.upright_waist_abs_ema <= self.upright_waist_abs_max
+      # Neg mean = 后仰 bias; block unlock until mean is above floor.
+      waist_sign_ok = self.upright_waist_mean_ema >= self.upright_waist_mean_min
+    dagger_ok = float(self.last_dagger_mix) >= float(self.dagger_mix_min)
     ready = (
       self.phase_iters >= self.body_min_iters
       and ep_ok
       and mse_ok
+      and waist_ok
+      and waist_sign_ok
+      and dagger_ok
     )
     if ready:
       self.hold_ok += 1
@@ -145,6 +191,9 @@ class ProgressiveCurriculum:
       self.iters_since_bump = 0
       self.events.append(
         f"unlock_arm teacher_mse_ema={self.teacher_mse_ema:.4f} "
+        f"upright_waist_abs_ema={self.upright_waist_abs_ema:.4f} "
+        f"upright_waist_mean_ema={self.upright_waist_mean_ema:.4f} "
+        f"dagger_mix={self.last_dagger_mix:.3f} "
         f"ep_len_ema={self.ep_len_ema:.1f}"
       )
 
@@ -203,6 +252,9 @@ class ProgressiveCurriculum:
       "curr_reach_ema": float(self.reach_ema),
       "curr_clear_reach_ema": float(self.clear_reach_ema),
       "curr_teacher_mse_ema": float(self.teacher_mse_ema),
+      "curr_upright_waist_abs_ema": float(self.upright_waist_abs_ema),
+      "curr_upright_waist_mean_ema": float(self.upright_waist_mean_ema),
+      "curr_dagger_mix": float(self.last_dagger_mix),
       "curr_ep_len_ema": float(self.ep_len_ema),
     }
 
@@ -218,6 +270,7 @@ class ProgressiveCurriculum:
       "reach_ema": float(self.reach_ema),
       "clear_reach_ema": float(self.clear_reach_ema),
       "teacher_mse_ema": float(self.teacher_mse_ema),
+      "upright_waist_abs_ema": float(self.upright_waist_abs_ema),
       "ep_len_ema": float(self.ep_len_ema),
       "_ema_inited": bool(self._ema_inited),
     }
@@ -233,5 +286,6 @@ class ProgressiveCurriculum:
     self.reach_ema = float(sd.get("reach_ema", 0.0))
     self.clear_reach_ema = float(sd.get("clear_reach_ema", 0.0))
     self.teacher_mse_ema = float(sd.get("teacher_mse_ema", 1.0))
+    self.upright_waist_abs_ema = float(sd.get("upright_waist_abs_ema", 1.0))
     self.ep_len_ema = float(sd.get("ep_len_ema", 0.0))
     self._ema_inited = bool(sd.get("_ema_inited", False))

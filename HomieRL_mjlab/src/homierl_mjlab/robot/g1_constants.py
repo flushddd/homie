@@ -29,8 +29,7 @@ from mjlab.utils.spec_config import CollisionCfg
 
 # Absolute path to HomieRL inspire-waist description.
 _INSPIRE_WAIST_DIR = Path(
-  "/home/flush/OpenHomie/HomieRL/legged_gym/resources/robots/"
-  "g1_inspire_description_waist"
+  "/home/eisr/homie/HomieRL/legged_gym/resources/robots/g1_inspire_description_waist"
 )
 INSPIRE_WAIST_XML = (
   _INSPIRE_WAIST_DIR / "g1_29dof_rev_1_0_with_inspire_hand_FTP.xml"

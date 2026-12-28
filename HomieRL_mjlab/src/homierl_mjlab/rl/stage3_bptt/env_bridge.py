@@ -181,13 +181,42 @@ def attractor_delta(
   return step
 
 
+def pack_container_geom_base(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """10-D container with center XYZ in Homie **base** (matches ``palm_b`` / SDF grid).
+
+  Command storage keeps task-frame XY + world ``z_b``. Imagination /
+  ``palm_probe_clearance`` / ``sdf_query_from_geom`` all query in base, so packing
+  raw command made clr saturate at ``(d_max-r)/d_max`` and zeroed safe gradients.
+  Box stays axis-aligned in base (fine while heading ≈ ``ref_yaw`` / standish).
+  """
+  n = env.num_envs
+  device = env.device
+  try:
+    cont = env.command_manager.get_term("container")
+  except Exception:  # noqa: BLE001
+    return torch.zeros(n, 10, device=device)
+  geom = cont.container.clone()
+  yaw = cont.ref_yaw
+  c, s = torch.cos(yaw), torch.sin(yaw)
+  x_t = geom[:, 0]
+  y_t = geom[:, 1]
+  cx_w = c * x_t - s * y_t + cont.ref_origin_xy[:, 0]
+  cy_w = s * x_t + c * y_t + cont.ref_origin_xy[:, 1]
+  cz_w = geom[:, 2]
+  center_w = torch.stack((cx_w, cy_w, cz_w), dim=-1)
+  center_b = world_to_base(env.scene["robot"], center_w)
+  out = geom.clone()
+  out[:, 0:3] = center_b
+  present = cont.present.reshape(n).float()
+  # Keep sizes / flags; zero entire row when absent so ``_present_from_geom`` is false.
+  out = out * present.unsqueeze(-1)
+  out[:, 6] = present  # b_rect / presence bit for imag gating
+  return out
+
+
 def goal_geom_from_env(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
-  """Goal = grasp target in base (3). Geom = container raw 10-D (may be zeros)."""
+  """Goal = grasp target in base (3). Geom = container 10-D in base (may be zeros)."""
   grasp = env.command_manager.get_term("grasp")
   env_ids = torch.arange(env.num_envs, device=env.device)
   goal = world_to_base(env.scene["robot"], grasp.target_pos_w, env_ids)
-  try:
-    cont = env.command_manager.get_command("container")
-  except Exception:  # noqa: BLE001
-    cont = torch.zeros(env.num_envs, 10, device=env.device)
-  return goal, cont
+  return goal, pack_container_geom_base(env)

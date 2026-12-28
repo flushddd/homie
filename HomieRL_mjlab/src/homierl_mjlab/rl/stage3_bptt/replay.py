@@ -23,6 +23,7 @@ class TransitionBatch:
   actor_action: torch.Tensor | None = None
   teacher_body: torch.Tensor | None = None
   loco_obs: torch.Tensor | None = None
+  clearance: torch.Tensor | None = None
 
 
 class EpisodeReplay:
@@ -32,7 +33,8 @@ class EpisodeReplay:
   multiple of ``N`` so wrap never splits a step (otherwise env stride breaks).
 
   Stores per-step ``present`` so imagination can match real safe/margin gating.
-  Optional ``actor_action`` / ``teacher_body`` / ``loco_obs`` for body_ee BC.
+  Optional ``actor_action`` / ``teacher_body`` / ``loco_obs`` / ``clearance`` for
+  body_ee BC and Stage-3.3 live arm clearance.
   Old checkpoints without ``present`` are not auto-migrated — rebuild replay.
   """
 
@@ -49,6 +51,7 @@ class EpisodeReplay:
     actor_action_dim: int = 0,
     teacher_body_dim: int = 0,
     loco_obs_dim: int = 0,
+    clearance_dim: int = 0,
     action_semantics: str = "",
   ):
     self.num_envs = max(1, int(num_envs))
@@ -63,6 +66,7 @@ class EpisodeReplay:
     self.actor_action_dim = int(actor_action_dim)
     self.teacher_body_dim = int(teacher_body_dim)
     self.loco_obs_dim = int(loco_obs_dim)
+    self.clearance_dim = int(clearance_dim)
     self.action_semantics = str(action_semantics)
     z = lambda d: torch.zeros(cap, d, device=device)
     self.state = z(state_dim)
@@ -83,6 +87,7 @@ class EpisodeReplay:
       z(self.teacher_body_dim) if self.teacher_body_dim > 0 else None
     )
     self.loco_obs = z(self.loco_obs_dim) if self.loco_obs_dim > 0 else None
+    self.clearance = z(self.clearance_dim) if self.clearance_dim > 0 else None
     self._ep_counter = 0
 
   def add_batch(
@@ -103,6 +108,7 @@ class EpisodeReplay:
     actor_action: torch.Tensor | None = None,
     teacher_body: torch.Tensor | None = None,
     loco_obs: torch.Tensor | None = None,
+    clearance: torch.Tensor | None = None,
   ) -> None:
     del new_episode
     n = int(state.shape[0])
@@ -139,6 +145,8 @@ class EpisodeReplay:
       self.teacher_body[slots] = teacher_body
     if self.loco_obs is not None and loco_obs is not None:
       self.loco_obs[slots] = loco_obs
+    if self.clearance is not None and clearance is not None:
+      self.clearance[slots] = clearance
     self.ptr = int((self.ptr + n) % self.capacity)
     self.size = min(self.capacity, self.size + n)
     self._steps_written += 1
@@ -161,6 +169,7 @@ class EpisodeReplay:
       actor_action=None if self.actor_action is None else self.actor_action[idx],
       teacher_body=None if self.teacher_body is None else self.teacher_body[idx],
       loco_obs=None if self.loco_obs is None else self.loco_obs[idx],
+      clearance=None if self.clearance is None else self.clearance[idx],
     )
 
   def _num_complete_steps(self) -> int:
@@ -181,7 +190,7 @@ class EpisodeReplay:
       ``states (B,H+1,S), controls (B,H,U), rewards (B,H), terminated (B,H),
       truncated (B,H), goals (B,G), geoms (B,Geom), present (B,),
       teacher_body (B,H,14)|None, actor_action (B,H,A)|None,
-      loco_obs (B,H,L)|None``
+      loco_obs (B,H,L)|None, clearance (B,H,C)|None``
     """
     h = int(horizon)
     n_envs = int(num_envs_hint) if num_envs_hint is not None else self.num_envs
@@ -206,7 +215,7 @@ class EpisodeReplay:
       [],
       [],
     )
-    teachers, actor_acts, locos = [], [], []
+    teachers, actor_acts, locos, clrs = [], [], [], []
     tries = 0
     max_start = n_steps - h
     while len(states) < batch and tries < batch * 100:
@@ -236,6 +245,8 @@ class EpisodeReplay:
         actor_acts.append(self.actor_action[idx[:-1]])
       if self.loco_obs is not None:
         locos.append(self.loco_obs[idx[:-1]])
+      if self.clearance is not None:
+        clrs.append(self.clearance[idx[:-1]])
     if not states:
       raise RuntimeError(
         "Failed to sample contiguous replay windows "
@@ -255,4 +266,5 @@ class EpisodeReplay:
     teacher_t = torch.stack(teachers, 0) if teachers else None
     actor_t = torch.stack(actor_acts, 0) if actor_acts else None
     loco_t = torch.stack(locos, 0) if locos else None
-    return out + (teacher_t, actor_t, loco_t)
+    clr_t = torch.stack(clrs, 0) if clrs else None
+    return out + (teacher_t, actor_t, loco_t, clr_t)

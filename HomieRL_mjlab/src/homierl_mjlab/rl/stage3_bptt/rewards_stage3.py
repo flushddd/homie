@@ -98,6 +98,72 @@ def soft_stability_reward(
   return -torch.tanh(over)
 
 
+def tracking_lin_xy_reward(
+  lin_vel_b: torch.Tensor,
+  cmd_lin_xy: torch.Tensor,
+  *,
+  sigma: float = 0.25,
+) -> torch.Tensor:
+  """Homie-style ``exp(-‖v_xy−c_xy‖² / σ)`` from packed / commanded body lin vel."""
+  err = torch.sum(torch.square(lin_vel_b[..., :2] - cmd_lin_xy[..., :2]), dim=-1)
+  return torch.exp(-err / max(float(sigma), 1e-6))
+
+
+def tracking_ang_z_reward(
+  ang_vel_b: torch.Tensor,
+  cmd_yaw: torch.Tensor,
+  *,
+  sigma: float = 0.25,
+) -> torch.Tensor:
+  """Homie-style yaw-rate tracking ``exp(-(ωz−c)² / σ)``."""
+  wz = ang_vel_b[..., 2] if ang_vel_b.shape[-1] > 1 else ang_vel_b.reshape(-1)
+  c = cmd_yaw.reshape(wz.shape)
+  err = torch.square(wz - c)
+  return torch.exp(-err / max(float(sigma), 1e-6))
+
+
+def tracking_height_reward(
+  root_z: torch.Tensor,
+  height_cmd: torch.Tensor,
+  *,
+  error_scale: float = 4.0,
+) -> torch.Tensor:
+  """Homie ``r_height`` proxy: ``exp(-|z−h*| · scale)`` (root z vs abs height cmd)."""
+  h = height_cmd.reshape(root_z.shape)
+  return torch.exp(-torch.abs(root_z - h) * float(error_scale))
+
+
+def soft_survive_reward(
+  tilt_rad: torch.Tensor,
+  root_z: torch.Tensor,
+  *,
+  fall_tilt_rad: float = 1.05,
+  soft_tilt_rad: float = 0.35,
+  min_z: float = 0.20,
+  soft_z: float = 0.05,
+) -> torch.Tensor:
+  """Soft live-survival proxy: penalize near-fall tilt and root sink below squat floor."""
+  tilt = soft_stability_reward(
+    tilt_rad, limit_rad=float(fall_tilt_rad), soft_rad=float(soft_tilt_rad)
+  )
+  z_gap = torch.relu(float(min_z) - root_z) / max(float(soft_z), 1e-3)
+  z_pen = -torch.tanh(z_gap)
+  return tilt + z_pen
+
+
+def action_scale_reward(
+  action: torch.Tensor,
+  action_ref: torch.Tensor,
+  *,
+  floor_frac: float = 0.75,
+) -> torch.Tensor:
+  """Penalize action-norm undershoot vs reference (fights imag smooth collapse)."""
+  n = action.norm(dim=-1)
+  n_ref = action_ref.detach().norm(dim=-1)
+  gap = torch.relu(float(floor_frac) * n_ref - n)
+  return -torch.square(gap / (n_ref + 1e-3))
+
+
 def stage3_reward_terms(
   *,
   palm_pos: torch.Tensor,

@@ -104,7 +104,21 @@ def _parse() -> argparse.Namespace:
     choices=("actor", "teacher", "zero"),
     help="Who fills a_body(14) in actor/body-only play: actor|teacher|zero.",
   )
+  p.add_argument(
+    "--compare-stage2",
+    action="store_true",
+    help=(
+      "Side-by-side: num_envs=2, env0=Stage3 a_body (--bptt-checkpoint), "
+      "env1=Stage2 HIM teacher (--stage2-checkpoint). Same cmds / Viser."
+    ),
+  )
   p.add_argument("--num-envs", type=int, default=1)
+  p.add_argument(
+    "--env-spacing",
+    type=float,
+    default=0.0,
+    help="Scene env_spacing (m). 0=default; --compare-stage2 defaults to 3.0.",
+  )
   p.add_argument(
     "--log-every",
     type=int,
@@ -272,14 +286,17 @@ class _PlayEnvAdapter:
     st.initialized[:] = False
     st.ensure_all(c.env, arm_left=c.arm_left)
     c.last_a.zero_()
-    c._force_reach_flags()
+    # Do not force is_waist — Viser "Enable waist target" owns the flag (oracle UX).
+    if c._loco_hist is not None:
+      c._loco_hist.zero_()
+    if c._loco_need_fill is not None:
+      c._loco_need_fill[:] = True
     self._publish_markers()
     return out
 
   def step(self, actions):
     obs, rew, dones, extras = self.vec.step(actions)
     c = self.collector
-    c._force_reach_flags()
     done_mask = (
       dones.bool()
       if torch.is_tensor(dones)
@@ -290,8 +307,11 @@ class _PlayEnvAdapter:
       c.last_a[done_mask] = 0.0
       st = _goal_state(c)
       st.reset_envs(c.env, done_ids, arm_left=c.arm_left)
+      if c._loco_need_fill is not None:
+        c._loco_need_fill[done_ids] = True
+      # Only refill done envs — reset() with no ids wipes ALL HIM history.
       if hasattr(c.policy, "reset"):
-        c.policy.reset()
+        c.policy.reset(done_ids)
     self._publish_markers()
     return obs, rew, dones, extras
 
@@ -320,6 +340,8 @@ class Stage3BpttPlayPolicy:
     zero_ee: bool = False,
     subgoal: str = "palm",
     loco_source: str = "actor",
+    loco_by_env: list[str] | None = None,
+    env_labels: list[str] | None = None,
   ):
     self.collector = collector
     self.log_every = max(0, int(log_every))
@@ -327,7 +349,23 @@ class Stage3BpttPlayPolicy:
     self.zero_ee = bool(zero_ee) or self.body_only
     self.subgoal = str(subgoal)
     self.loco_source = str(loco_source)
+    self.loco_by_env = (
+      [str(s) for s in loco_by_env] if loco_by_env is not None else None
+    )
+    self.env_labels = (
+      [str(s) for s in env_labels] if env_labels is not None else None
+    )
     self._step = 0
+
+  def _loco_for(self, env_id: int) -> str:
+    if self.loco_by_env is not None and 0 <= env_id < len(self.loco_by_env):
+      return str(self.loco_by_env[env_id])
+    return self.loco_source
+
+  def _label_for(self, env_id: int) -> str:
+    if self.env_labels is not None and 0 <= env_id < len(self.env_labels):
+      return str(self.env_labels[env_id])
+    return f"env{env_id}"
 
   def reset(self) -> None:
     c = self.collector
@@ -335,48 +373,98 @@ class Stage3BpttPlayPolicy:
     st.initialized[:] = False
     st.ensure_all(c.env, arm_left=c.arm_left)
     c.last_a.zero_()
-    c._force_reach_flags()
+    if c._loco_hist is not None:
+      c._loco_hist.zero_()
+    if c._loco_need_fill is not None:
+      c._loco_need_fill[:] = True
     self._step = 0
+
+  def _maybe_idle_clear_grasp(self, env) -> None:
+    """Idle-clear only envs not driven by Viser waist target.
+
+    Body-only used to clear *all* envs every step, which wiped grasp goals and
+    ignored bend cmds. Keep phase-2 idle zeros where the GUI is off; leave
+    active waist-target envs alone so loco obs sees real targets.
+    """
+    if not (self.body_only or self.subgoal == "palm"):
+      return
+    from homierl_mjlab.rl.stage3_bptt.hierarchical import (
+      clear_grasp_idle_for_loco,
+    )
+
+    grasp = env.command_manager.get_term("grasp")
+    n = int(env.num_envs)
+    device = env.device
+    clear_mask = torch.ones(n, dtype=torch.bool, device=device)
+    gui = getattr(grasp, "_gui_enabled", None)
+    get_idx = getattr(grasp, "_gui_get_env_idx", None)
+    if gui is not None and bool(gui.value) and callable(get_idx):
+      idx = int(get_idx())
+      if 0 <= idx < n:
+        clear_mask[idx] = False
+    ids = clear_mask.nonzero(as_tuple=False).flatten()
+    if ids.numel() > 0:
+      clear_grasp_idle_for_loco(env, ids)
 
   def _maybe_log(self, *, mode: str, packed_a: torch.Tensor) -> None:
     if self.log_every <= 0 or self._step % self.log_every != 0:
       return
     c = self.collector
     st = _goal_state(c)
-    goal = st.p_goal_w[0].detach().float().cpu().tolist()
-    sub = st.p_sub_w[0].detach().float().cpu().tolist()
+    n = int(c.env.num_envs)
+    ids = range(n) if n <= 2 else (0,)
     body = getattr(c.env, "_homie_bptt_goal_body", None)
-    body_s = (
-      f" body=({body[0,0]:.3f},{body[0,1]:.3f},{body[0,2]:.3f})"
-      if body is not None
-      else ""
-    )
-    if c.body_ee:
-      a = packed_a[0].detach().float().cpu()
-      bn = float(a[:14].norm().item())
-      ee = a[14:17].tolist()
-      print(
-        f"[bptt-play] step={self._step} mode={mode} arm="
-        f"{'L' if c.arm_left else 'R'} "
-        f"a_body_norm={bn:.3f} "
-        f"a_ee=({ee[0]:+.4f},{ee[1]:+.4f},{ee[2]:+.4f}) "
-        f"p_sub=({sub[0]:+.3f},{sub[1]:+.3f},{sub[2]:+.3f}) "
-        f"p_goal=({goal[0]:+.3f},{goal[1]:+.3f},{goal[2]:+.3f})"
-        f"{body_s}"
+    exec_b = getattr(c, "_last_exec_body", None)
+    teach_b = getattr(c, "_last_teacher_body", None)
+    for i in ids:
+      goal = st.p_goal_w[i].detach().float().cpu().tolist()
+      sub = st.p_sub_w[i].detach().float().cpu().tolist()
+      body_s = (
+        f" body=({body[i,0]:.3f},{body[i,1]:.3f},{body[i,2]:.3f})"
+        if body is not None
+        else ""
       )
-    else:
-      a = packed_a[0].detach().float().cpu().tolist()
-      print(
-        f"[bptt-play] step={self._step} mode={mode} "
-        f"actor_a=({a[0]:+.4f},{a[1]:+.4f},{a[2]:+.4f}) "
-        f"p_sub=({sub[0]:+.3f},{sub[1]:+.3f},{sub[2]:+.3f}) "
-        f"p_goal=({goal[0]:+.3f},{goal[1]:+.3f},{goal[2]:+.3f})"
-        f"{body_s}"
-      )
+      tag = self._label_for(i)
+      src = self._loco_for(i)
+      if c.body_ee:
+        a = packed_a[i].detach().float().cpu()
+        bn = float(a[:14].norm().item())
+        ee = a[14:17].tolist()
+        # Waist pitch act (idx 13): MJCF +Y, neg≈后仰.
+        stu_wp = float(a[13].item()) if a.numel() >= 14 else float("nan")
+        if exec_b is not None and teach_b is not None:
+          en = float(exec_b[i].float().norm().item())
+          tn = float(teach_b[i].float().norm().item())
+          rn = float((exec_b[i] - teach_b[i]).float().norm().item())
+          tw = float(teach_b[i, 13].item())
+          ew = float(exec_b[i, 13].item())
+          trust_s = (
+            f" exec={en:.3f} teach={tn:.3f} resid={rn:.3f}"
+            f" wp(stu/teach/exec)={stu_wp:+.3f}/{tw:+.3f}/{ew:+.3f}"
+          )
+        else:
+          trust_s = f" wp_stu={stu_wp:+.3f}"
+        print(
+          f"[bptt-play] step={self._step} {tag} loco={src} mode={mode} arm="
+          f"{'L' if c.arm_left else 'R'} "
+          f"a_body_norm={bn:.3f}{trust_s} "
+          f"a_ee=({ee[0]:+.4f},{ee[1]:+.4f},{ee[2]:+.4f}) "
+          f"p_sub=({sub[0]:+.3f},{sub[1]:+.3f},{sub[2]:+.3f}) "
+          f"p_goal=({goal[0]:+.3f},{goal[1]:+.3f},{goal[2]:+.3f})"
+          f"{body_s}"
+        )
+      else:
+        a = packed_a[i].detach().float().cpu().tolist()
+        print(
+          f"[bptt-play] step={self._step} {tag} loco={src} mode={mode} "
+          f"actor_a=({a[0]:+.4f},{a[1]:+.4f},{a[2]:+.4f}) "
+          f"p_sub=({sub[0]:+.3f},{sub[1]:+.3f},{sub[2]:+.3f}) "
+          f"p_goal=({goal[0]:+.3f},{goal[1]:+.3f},{goal[2]:+.3f})"
+          f"{body_s}"
+        )
 
   def __call__(self, obs_td):
     c = self.collector
-    c._force_reach_flags()
     st = _goal_state(c)
     st.ensure_all(c.env, arm_left=c.arm_left)
     _sync_true_goal_from_viser(c)
@@ -384,6 +472,7 @@ class Stage3BpttPlayPolicy:
     mode = str(getattr(c, "ee_mode", "actor"))
 
     from homierl_mjlab.rl.stage3_bptt.hierarchical import (
+      clear_grasp_idle_for_loco,
       inject_subgoal_into_grasp,
       palm_pos_world,
     )
@@ -391,6 +480,11 @@ class Stage3BpttPlayPolicy:
     if c.body_ee:
       # Stage3 dual-head: a_body(14) + a_ee(3). Env residual held at 0;
       # arms chase injected p_sub via DLS when arm chase is ON.
+      # Per-env loco: --compare-stage2 → env0=actor, env1=teacher.
+      loco_srcs = [self._loco_for(i) for i in range(n)]
+      any_actor = any(s == "actor" for s in loco_srcs)
+      any_teacher = any(s == "teacher" for s in loco_srcs)
+      any_zero = any(s == "zero" for s in loco_srcs)
       need_teacher_body = False
       if mode == "goal":
         p_sub = st.p_goal_w
@@ -404,21 +498,17 @@ class Stage3BpttPlayPolicy:
         a_ee = torch.zeros(n, 3, device=c.device)
         need_teacher_body = True
       elif mode == "actor" and (
-        c.actor is not None or self.loco_source in ("teacher", "zero")
+        c.actor is not None or any_teacher or any_zero
       ):
         if c.actor is not None:
           a_body, a_ee = c._actor_body_ee()
         else:
           a_body = torch.zeros(n, c.body_dim, device=c.device)
           a_ee = torch.zeros(n, 3, device=c.device)
-        if self.loco_source == "zero":
-          a_body = torch.zeros(n, c.body_dim, device=c.device)
-        elif self.loco_source == "teacher":
-          need_teacher_body = True
-        # Force a_ee:=0 for body-only / zero-ee / non-actor loco — then pin
+        # Force a_ee:=0 for body-only / zero-ee / any non-actor env — then pin
         # p_sub to palm (loco stability) or Viser p_goal (body + DLS).
         force_zero_ee = (
-          self.zero_ee or self.body_only or self.loco_source != "actor"
+          self.zero_ee or self.body_only or (not any_actor)
         )
         if force_zero_ee:
           a_ee = torch.zeros(n, 3, device=c.device)
@@ -456,16 +546,28 @@ class Stage3BpttPlayPolicy:
         )
         need_teacher_body = True
 
-      inject_subgoal_into_grasp(c.env, p_sub)
+      # Match train: teacher/BC see true goal; IK (if on) chases p_sub.
+      # body-only pins p_sub:=palm (loco check). body+ik pins p_sub:=p_goal.
       c.env._homie_bptt_goal_w = st.p_goal_w
       c.env._homie_bptt_sub_w = st.p_sub_w
-      obs_td = c.vec.get_observations()
-      with torch.inference_mode():
-        full_teacher = c.policy(obs_td)
       from homierl_mjlab.rl.stage3_bptt.collector import (
+        flat_him_actor_obs,
         normalize_teacher_actions,
         safe_exec_body,
       )
+
+      # Grasp / twist: leave Viser-owned (waist target + velocity/height).
+      # Only idle-clear envs that are not under an active waist GUI — wiping
+      # every step killed goals and made body-only play ignore bend cmds.
+      # Never inject palm into grasp while is_waist=0 (OOD → teacher 后仰).
+      self._maybe_idle_clear_grasp(c.env)
+      obs_td = c.vec.get_observations()
+      loco_step = flat_him_actor_obs(obs_td)
+      if c._loco_hist is not None:
+        loco_hist = c._advance_loco_hist(loco_step)
+        c._last_loco_obs = loco_hist.detach()
+      with torch.inference_mode():
+        full_teacher = c.policy(obs_td)
 
       # Same as phase-1/2: raw HIM mean, ±clip_actions.
       full_teacher = normalize_teacher_actions(
@@ -474,16 +576,57 @@ class Stage3BpttPlayPolicy:
         clip=float(getattr(c.cfg, "teacher_action_clip", 100.0)),
       )
       teacher_body = full_teacher[..., : c.body_dim].detach()
+      exec_body = teacher_body.clone()
+      a_body = teacher_body.clone()
       if need_teacher_body or c.actor is None:
-        a_body = teacher_body
-        exec_body = teacher_body
-      elif self.loco_source == "zero":
-        a_body = torch.zeros(n, c.body_dim, device=c.device)
-        exec_body = teacher_body
+        pass  # all teacher
       else:
-        # Trust-region in the normalized space — no takeoff.
-        exec_body = a_body
-        
+        student_body = teacher_body
+        if (
+          c._last_loco_obs is not None
+          and getattr(c.actor, "body_net", None) is not None
+        ):
+          with torch.no_grad():
+            student_body = c.actor._clip_body(
+              c.actor.body_net(c._last_loco_obs)
+            )
+        from homierl_mjlab.rl.stage3_bptt.collector import apply_teacher_waist
+
+        waist_from_teacher = bool(
+          getattr(c.cfg, "body_waist_use_teacher", False)
+        )
+        student_body = apply_teacher_waist(
+          student_body, teacher_body, enabled=waist_from_teacher
+        )
+        _wt = getattr(c.cfg, "body_waist_trust_region", None)
+        trusted = safe_exec_body(
+          student_body,
+          teacher_body,
+          mix=1.0,
+          trust=float(getattr(c.cfg, "body_trust_region", 0.20)),
+          max_norm=float(getattr(c.cfg, "body_max_norm", 0.0)),
+          waist_trust=(
+            None
+            if _wt is None or float(_wt) < 0.0
+            else float(_wt)
+          ),
+          waist_use_teacher=waist_from_teacher,
+        )
+        for i, src in enumerate(loco_srcs):
+          if src == "zero":
+            a_body[i] = 0.0
+            exec_body[i] = teacher_body[i]
+          elif src == "actor":
+            a_body[i] = student_body[i]
+            exec_body[i] = trusted[i]
+          else:
+            a_body[i] = teacher_body[i]
+            exec_body[i] = teacher_body[i]
+      # DLS chase only when not body-only / palm pin (arm chase / body+ik).
+      if not (self.body_only or self.subgoal == "palm"):
+        inject_subgoal_into_grasp(c.env, p_sub)
+      else:
+        self._maybe_idle_clear_grasp(c.env)
       packed = torch.cat((a_body, a_ee), dim=-1)
       act = full_teacher.clone()
       act[:, : c.body_dim] = exec_body
@@ -492,6 +635,9 @@ class Stage3BpttPlayPolicy:
       elif act.shape[-1] == 14:
         act = torch.cat((act, torch.zeros(n, 3, device=c.device)), dim=-1)
       c.last_a = packed.detach()
+      # Stash exec vs raw so logs show trust-region residual (stand drift cause).
+      c._last_exec_body = exec_body.detach()
+      c._last_teacher_body = teacher_body.detach()
       self._maybe_log(mode=mode, packed_a=packed)
       self._step += 1
       return act
@@ -575,7 +721,17 @@ def _run_standard_mjlab_oracle(stage2: str) -> int:
 
 def main() -> int:
   args = _parse()
-  need_actor = str(args.ee_mode) in ("actor", "attractor")
+  compare = bool(args.compare_stage2)
+  need_actor = str(args.ee_mode) in ("actor", "attractor") or compare
+  if compare and str(args.ee_mode) == "goal":
+    # Compare needs Stage3 actor on env0; goal mode would skip BPTT load.
+    args.ee_mode = "actor"
+  # Must be set before importing homierl_mjlab: play_env_cfg is baked at
+  # register time (SDF/action trail zeros, crate OFF, standing ranges).
+  if str(args.ee_mode) != "goal":
+    import os
+
+    os.environ["HOMIE_PLAY_ORACLE_SUBGOAL"] = "1"
   payload: dict = {}
   bptt_path = Path(args.bptt_checkpoint) if args.bptt_checkpoint else None
   if bptt_path is not None and str(bptt_path):
@@ -596,7 +752,8 @@ def main() -> int:
       return 2
   elif need_actor:
     print(
-      "error: --bptt-checkpoint required for --ee-mode actor/attractor",
+      "error: --bptt-checkpoint required for --ee-mode actor/attractor"
+      + (" / --compare-stage2" if compare else ""),
       file=sys.stderr,
     )
     return 2
@@ -702,6 +859,13 @@ def main() -> int:
     body_dim=int(saved_cfg.get("body_dim", 14)),
     ee_dim=int(saved_cfg.get("ee_dim", 3)),
     body_trust_region=float(saved_cfg.get("body_trust_region", 0.20)),
+    # One-model: waist trust matches body (0.20). Old 0.05 hid banana in band.
+    body_waist_trust_region=float(
+      saved_cfg.get("body_waist_trust_region", 0.20)
+    ),
+    body_waist_use_teacher=bool(
+      saved_cfg.get("body_waist_use_teacher", False)
+    ),
     body_max_norm=float(saved_cfg.get("body_max_norm", 0.0)),
     body_exec_mix=float(saved_cfg.get("body_exec_mix", 0.0)),
     teacher_action_norm=str(saved_cfg.get("teacher_action_norm", "none")),
@@ -715,8 +879,38 @@ def main() -> int:
     cfg.actor_hidden = tuple(saved_cfg["actor_hidden"])
 
   loco_src = str(args.loco_source)
+  loco_by_env: list[str] | None = None
+  env_labels: list[str] | None = None
+  num_envs = int(args.num_envs)
+  env_spacing = float(args.env_spacing) if float(args.env_spacing) > 0 else None
+  if compare:
+    if not bptt_path or not Path(stage2).is_file():
+      print(
+        "error: --compare-stage2 needs both --bptt-checkpoint and "
+        "--stage2-checkpoint",
+        file=sys.stderr,
+      )
+      return 2
+    num_envs = 2
+    loco_src = "actor"  # env0; env1 forced teacher below
+    loco_by_env = ["actor", "teacher"]
+    env_labels = ["S3", "S2"]
+    if env_spacing is None:
+      env_spacing = 3.0
+    # Keep train-scale trust on env0. trust=0 applies raw under-cloned
+    # a_body (norm~1 vs teach~3.6) and the robot falls immediately — useful
+    # only as a stress test, not default compare UX.
+    print(
+      "[bptt-play] COMPARE: env0=Stage3 a_body with trust="
+      f"{cfg.body_trust_region:.2f} (set 0 only to stress-test raw student); "
+      f"env1=pure teacher; Twist broadcast to both"
+    )
   body_only = bool(args.body_only)
-  zero_ee = bool(args.zero_ee_delta) or body_only or loco_src != "actor"
+  zero_ee = (
+    bool(args.zero_ee_delta)
+    or body_only
+    or (loco_src != "actor" and not compare)
+  )
   subgoal = str(args.subgoal)
   if subgoal == "auto":
     if body_only:
@@ -725,15 +919,24 @@ def main() -> int:
       subgoal = "goal"
     else:
       subgoal = "palm"
-  # body-only always locks arms; body+ik (zero-ee + goal) uses oracle UX
-  # (Arm chase checkbox after waist target).
-  arm_chase_gate = (not body_only) and (subgoal == "goal" or not zero_ee)
+  # Always gate IK on Viser "Arm chase". body-only forces hold (stability);
+  # body+ik starts OFF until user enables after waist target.
+  arm_chase_gate = True
+  force_hold_arms = bool(body_only)
   print(
     f"[bptt-play] control_mode={cfg.control_mode} semantics={cfg.action_semantics} "
     f"curriculum={cur} ee_mode={args.ee_mode} loco_source={loco_src} "
     f"body_only={body_only} zero_ee={zero_ee} subgoal={subgoal}"
   )
-  if str(args.ee_mode) == "palm":
+  if compare:
+    print(
+      "[bptt-play] COMPARE side-by-side:\n"
+      f"  env0 {env_labels[0]} = Stage3 a_body + trust "
+      f"{cfg.body_trust_region:.2f} ← {bptt_path}\n"
+      f"  env1 {env_labels[1]} = Stage2 HIM teacher ← {stage2}\n"
+      f"  num_envs=2 spacing={env_spacing}m; Twist/height broadcast to BOTH envs"
+    )
+  elif str(args.ee_mode) == "palm":
     print("[bptt-play] actor BYPASSED — p_sub := palm (stand / loco only)")
   elif need_actor and loco_src == "actor":
     print(
@@ -752,13 +955,14 @@ def main() -> int:
   collector = Stage3SimCollector(
     cfg,
     stage2_checkpoint=stage2,
-    num_envs=int(args.num_envs),
+    num_envs=num_envs,
     ee_mode="attractor",
     actor=None,
     play=True,
+    env_spacing=env_spacing,
   )
   collector.ee_mode = str(args.ee_mode)
-  if need_actor and loco_src == "actor":
+  if need_actor and (loco_src == "actor" or compare):
     loco_dim = int(
       payload.get("loco_obs_dim", getattr(collector, "loco_obs_dim", 0)) or 0
     )
@@ -801,16 +1005,19 @@ def main() -> int:
     else:
       print("[bptt-play] Stage3 actor not loaded (control-link test)")
 
+  collector.env._homie_play_force_hold_arms = bool(force_hold_arms)
   collector.env._homie_play_arm_chase = False
   ee = collector.env.action_manager.get_term("ee_residual")
   if hasattr(ee, "_require_play_arm_chase"):
+    # True ⇒ IK only when env._homie_play_arm_chase. body-only used to set
+    # False here, which skipped the gate and let is_target raise arms → 后仰.
     ee._require_play_arm_chase = bool(arm_chase_gate)
   if (collector.hierarchical or collector.body_ee) and hasattr(ee, "_use_policy_delta"):
     ee._use_policy_delta = False
   if body_only or (zero_ee and subgoal == "palm"):
     print(
-      "[bptt-play] a_ee:=0, p_sub:=palm, arm chase OFF "
-      "(verify Stage3 a_body / lower-limb stability)"
+      "[bptt-play] a_ee:=0, arm chase FORCED OFF | Viser twist + waist "
+      "target kept (idle-clear only when waist GUI off)"
     )
   elif zero_ee and subgoal == "goal":
     print(
@@ -827,8 +1034,6 @@ def main() -> int:
   _install_dual_target_debug_vis(
     collector.env, show_sub=collector.hierarchical or collector.body_ee
   )
-  if arm_chase_gate:
-    collector._force_reach_flags()
   st = _goal_state(collector)
   st.ensure_all(collector.env, arm_left=collector.arm_left)
   collector.env._homie_bptt_goal_w = st.p_goal_w
@@ -842,11 +1047,17 @@ def main() -> int:
     zero_ee=zero_ee,
     subgoal=subgoal,
     loco_source=loco_src,
+    loco_by_env=loco_by_env,
+    env_labels=env_labels,
   )
   viewer = ViserPlayViewer(
     play_env, policy, verbosity=VerbosityLevel.INFO
   )
   print("[bptt-play] open the Viser URL printed by mjlab; Reset re-samples p_goal")
+  if compare:
+    print(
+      "[bptt-play] tip: Viser env dropdown / camera — env0=S3 student, env1=S2 teacher"
+    )
   viewer.run()
   return 0
 

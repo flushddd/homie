@@ -13,7 +13,8 @@ Cartesian ``ee_error_clip``, per-iter ``max_joint_delta``, and total IK
 solution ``max_ik_solution_delta`` vs measured q. With ``lock_wrist``,
 wrist joints stay at default; IK runs on shoulder+elbow only.
 
-Inactive reach envs (``is_target=0``) hold arm joints at default.
+Inactive reach envs (``is_target=0``) hold arm joints at default, or at the
+3.3 idle hang pose when ``idle_arm_hang`` is on.
 """
 
 from __future__ import annotations
@@ -79,6 +80,10 @@ _ARM_AXES_LOCAL = (
   (0.0, 1.0, 0.0),
   (0.0, 0.0, 1.0),
 )
+# G1 elbow=0 puts the palm ~36 cm forward. Pitch 0.40 + elbow 1.00 tucks the
+# idle palm beside the torso at z≈0.52 so it does not spear a front crate.
+_IDLE_HANG_LEFT = (0.40, 0.0, 0.0, 1.00, 0.0, 0.0, 0.0)
+_IDLE_HANG_RIGHT = (0.40, 0.0, 0.0, 1.00, 0.0, 0.0, 0.0)
 
 
 def _quat_apply(quat_wxyz: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
@@ -149,6 +154,9 @@ class EeResidualIkAction(ActionTerm):
     self._avoid_lift_margin = float(cfg.avoid_lift_margin)
     self._avoid_xy_slow = float(cfg.avoid_xy_slow)
     self._avoid_repulsion = float(cfg.avoid_repulsion_gain)
+    self._idle_arm_hang = bool(getattr(cfg, "idle_arm_hang", False))
+    self._residual_after_clip = bool(getattr(cfg, "residual_after_clip", False))
+    self._err_clip_final = float(getattr(cfg, "ee_error_clip_final", 0.10))
     self._elbow_pref = float(cfg.elbow_pref)
     self._retract_boost = float(cfg.retract_nullspace_boost)
     self._require_play_arm_chase = bool(cfg.require_play_arm_chase)
@@ -158,8 +166,17 @@ class EeResidualIkAction(ActionTerm):
     self._right_lim = limits[self._right_ids].clone()
     # Smoothed joint command (like Homie arm goal hold / phase-1/2 interp).
     default = self.robot.data.default_joint_pos
+    self._left_hang = torch.tensor(
+      _IDLE_HANG_LEFT, device=self.device, dtype=torch.float32
+    )
+    self._right_hang = torch.tensor(
+      _IDLE_HANG_RIGHT, device=self.device, dtype=torch.float32
+    )
     self._left_cmd = default[:, self._left_ids].clone()
     self._right_cmd = default[:, self._right_ids].clone()
+    if self._idle_arm_hang:
+      self._left_cmd[:] = self._left_hang
+      self._right_cmd[:] = self._right_hang
     self._blend = float(cfg.joint_target_blend)
     self._use_policy_delta = bool(cfg.use_policy_delta)
     # Proximal nullspace: light shoulders, strong elbow → bent-arm preference so
@@ -197,23 +214,32 @@ class EeResidualIkAction(ActionTerm):
     delta = self._scale * torch.tanh(self._raw)
     self._delta = torch.maximum(torch.minimum(delta, self._clip), -self._clip)
 
+  def _idle_pose(
+    self, default: torch.Tensor, joint_ids: torch.Tensor, hang: torch.Tensor
+  ) -> torch.Tensor:
+    if self._idle_arm_hang:
+      return hang.view(1, -1).expand(default.shape[0], -1)
+    return default[:, joint_ids]
+
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     default = self.robot.data.default_joint_pos
+    left_idle = self._idle_pose(default, self._left_ids, self._left_hang)
+    right_idle = self._idle_pose(default, self._right_ids, self._right_hang)
     if env_ids is None:
       self._raw.zero_()
       self._delta.zero_()
-      self._left_cmd[:] = default[:, self._left_ids]
-      self._right_cmd[:] = default[:, self._right_ids]
+      self._left_cmd[:] = left_idle
+      self._right_cmd[:] = right_idle
     else:
       self._raw[env_ids] = 0.0
       self._delta[env_ids] = 0.0
-      self._left_cmd[env_ids] = default[env_ids][:, self._left_ids]
-      self._right_cmd[env_ids] = default[env_ids][:, self._right_ids]
+      self._left_cmd[env_ids] = left_idle[env_ids]
+      self._right_cmd[env_ids] = right_idle[env_ids]
 
   def apply_actions(self) -> None:
     grasp = self._env.command_manager.get_term("grasp")
     arm = grasp.target_arm.squeeze(-1)
-    # Reach mode only (is_target=1). Waist-only / loco keep arms at default.
+    # Reach mode only (is_target=1). Waist-only / loco keep arms at idle pose.
     is_reach = grasp.is_target.squeeze(-1) > 0.5
     # Play demo: hold arms until Viser "Arm chase" is ON (set target first).
     if self._require_play_arm_chase and not bool(
@@ -224,8 +250,10 @@ class EeResidualIkAction(ActionTerm):
     right_mask = is_reach & (arm > 1.5)
 
     default = self.robot.data.default_joint_pos
-    left_tgt = default[:, self._left_ids].clone()
-    right_tgt = default[:, self._right_ids].clone()
+    left_idle = self._idle_pose(default, self._left_ids, self._left_hang)
+    right_idle = self._idle_pose(default, self._right_ids, self._right_hang)
+    left_tgt = left_idle.clone()
+    right_tgt = right_idle.clone()
 
     # Homie: error = (target - ee) + delta, then clip (rate-limit toward target).
     tgt_b = world_to_base(self.robot, grasp.target_pos_w)
@@ -255,19 +283,37 @@ class EeResidualIkAction(ActionTerm):
         out_targets=right_tgt,
       )
 
-    # Non-reach: ease commands back to default so play on/off is not a hard snap.
+    # Non-reach: ease commands back to idle pose so play on/off is not a hard snap.
+    # BODY BC arm curriculum owns idle arm PD targets — do not stomp them back
+    # to default (that zeroed phase-2 arm distribution and made waist BC OOD
+    # when IK later raised the arms).
     idle = ~is_reach
+    body_arm_curr = bool(getattr(self._env, "_homie_body_arm_curriculum", False))
+    if body_arm_curr and not bool(is_reach.any()):
+      return
     if bool(idle.any()):
       ids = idle.nonzero(as_tuple=False).flatten()
-      a = self._blend
-      self._left_cmd[ids] = (1.0 - a) * self._left_cmd[ids] + a * default[ids][
-        :, self._left_ids
-      ]
-      self._right_cmd[ids] = (1.0 - a) * self._right_cmd[ids] + a * default[ids][
-        :, self._right_ids
-      ]
-      left_tgt[ids] = self._left_cmd[ids]
-      right_tgt[ids] = self._right_cmd[ids]
+      if body_arm_curr:
+        # Reach envs still IK above; idle envs leave targets to curriculum.
+        pass
+      else:
+        a = self._blend
+        self._left_cmd[ids] = (1.0 - a) * self._left_cmd[ids] + a * left_idle[ids]
+        self._right_cmd[ids] = (1.0 - a) * self._right_cmd[ids] + a * right_idle[ids]
+        left_tgt[ids] = self._left_cmd[ids]
+        right_tgt[ids] = self._right_cmd[ids]
+
+    if body_arm_curr and bool(idle.any()):
+      # Only write IK targets for reach envs; idle kept by curriculum event.
+      if bool(left_mask.any()):
+        self.robot.set_joint_position_target(
+          left_tgt, joint_ids=self._left_ids
+        )
+      if bool(right_mask.any()):
+        self.robot.set_joint_position_target(
+          right_tgt, joint_ids=self._right_ids
+        )
+      return
 
     self.robot.set_joint_position_target(left_tgt, joint_ids=self._left_ids)
     self.robot.set_joint_position_target(right_tgt, joint_ids=self._right_ids)
@@ -308,13 +354,19 @@ class EeResidualIkAction(ActionTerm):
     # Palm TCP in world (hand center), not wrist_yaw origin.
     ee_w = link_point_pos_w(self.robot, ee_body, palm_offset, ids)
     ee_b = world_to_base(self.robot, ee_w, ids)
-    # Homie: pos_error = (target - ee) + delta_e3, then clip ±0.1.
-    err = (target_base[ids] - ee_b) + self._delta[ids]
+    # Homie: pos_error = (target - ee) + delta_e3, then clip.
+    # 3.3 guidance: clip the lift/avoid chase first, then add residual so a
+    # saturated rim waypoint cannot swallow the policy correction.
+    err = target_base[ids] - ee_b
+    if not self._residual_after_clip:
+      err = err + self._delta[ids]
     # Open-crate lift-over + SDF repulsion so IK does not plow through walls.
     if self._avoid_container:
       from homierl_mjlab.mdp.sdf_observations import container_ik_avoidance_bias
 
       grasp = self._env.command_manager.get_term("grasp")
+      elbow_w = self.robot.data.body_link_pos_w[ids, int(body_ids[3].item())]
+      shoulder_w = self.robot.data.body_link_pos_w[ids, int(body_ids[0].item())]
       err = err + container_ik_avoidance_bias(
         self._env,
         ids,
@@ -324,8 +376,14 @@ class EeResidualIkAction(ActionTerm):
         lift_margin=self._avoid_lift_margin,
         xy_slow=self._avoid_xy_slow,
         repulsion_gain=self._avoid_repulsion,
+        elbow_w=elbow_w,
+        shoulder_w=shoulder_w,
       )
     err = torch.maximum(torch.minimum(err, self._err_clip), -self._err_clip)
+    if self._residual_after_clip:
+      err = err + self._delta[ids]
+      final = err.new_tensor(self._err_clip_final)
+      err = torch.maximum(torch.minimum(err, final), -final)
 
     m = int(ids.numel())
     n_arm = int(joint_ids.numel())
@@ -443,6 +501,11 @@ class EeResidualIkActionCfg(ActionTermCfg):
   avoid_lift_margin: float = 0.05
   avoid_xy_slow: float = 0.25
   avoid_repulsion_gain: float = 1.0
+  # 3.3: idle / non-reach arms tuck with bent elbows instead of all-zero raise.
+  idle_arm_hang: bool = False
+  # 3.3: clip lift/avoid chase first, then add residual.
+  residual_after_clip: bool = False
+  ee_error_clip_final: float = 0.10
   # If False, ignore policy EE residual (recommended for play on phase-2 ckpt).
   use_policy_delta: bool = True
   # Play demo: IK only runs when env._homie_play_arm_chase is True.

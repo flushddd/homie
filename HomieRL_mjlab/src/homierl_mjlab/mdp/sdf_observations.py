@@ -196,6 +196,70 @@ def ee_target_error(
   return err * active
 
 
+def _sphere_clearance_repulsion_base(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor,
+  pts_w: torch.Tensor,
+  *,
+  present: torch.Tensor,
+  cx: torch.Tensor,
+  cy: torch.Tensor,
+  z_b: torch.Tensor,
+  inner_x: torch.Tensor,
+  inner_y: torch.Tensor,
+  h_c: torch.Tensor,
+  t_wall: torch.Tensor,
+  radius: float,
+  d_safe: float,
+  repulsion_gain: float,
+  d_max: float,
+  fd_eps: float,
+) -> torch.Tensor:
+  """Push a sphere out when net clearance ``phi - r`` is below ``d_safe``."""
+  from homierl_mjlab.mdp.base_frame import rotate_world_to_base
+
+  robot = env.scene["robot"]
+  pts = pts_w.unsqueeze(1)
+  phi, _ = query_open_box_distance(
+    pts,
+    present=present,
+    cx=cx,
+    cy=cy,
+    z_b=z_b,
+    inner_x=inner_x,
+    inner_y=inner_y,
+    h_c=h_c,
+    t_wall=t_wall,
+    d_max=d_max,
+  )
+  phi0 = phi[:, 0]
+  eps = float(fd_eps)
+  eye = torch.eye(3, device=pts_w.device, dtype=pts_w.dtype)
+  grads = []
+  for ax in range(3):
+    pts_d = pts + eps * eye[ax].view(1, 1, 3)
+    phi_d, _ = query_open_box_distance(
+      pts_d,
+      present=present,
+      cx=cx,
+      cy=cy,
+      z_b=z_b,
+      inner_x=inner_x,
+      inner_y=inner_y,
+      h_c=h_c,
+      t_wall=t_wall,
+      d_max=d_max,
+    )
+    grads.append((phi_d[:, 0] - phi0) / eps)
+  grad_w = torch.stack(grads, dim=-1)
+  grad_n = torch.linalg.norm(grad_w, dim=-1, keepdim=True).clamp(min=1e-6)
+  grad_hat_w = grad_w / grad_n
+  clearance = phi0 - float(radius)
+  viol = torch.clamp(float(d_safe) - clearance, min=0.0)
+  rep_w = (float(repulsion_gain) * viol).unsqueeze(-1) * grad_hat_w
+  return rotate_world_to_base(robot, rep_w, env_ids)
+
+
 def container_ik_avoidance_bias(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor,
@@ -209,16 +273,20 @@ def container_ik_avoidance_bias(
   repulsion_gain: float = 1.0,
   d_max: float = 0.40,
   fd_eps: float = 0.01,
+  elbow_w: torch.Tensor | None = None,
+  shoulder_w: torch.Tensor | None = None,
+  palm_radius: float = 0.05,
+  elbow_radius: float = 0.055,
+  shoulder_radius: float = 0.06,
 ) -> torch.Tensor:
   """Base-frame bias added to IK Cartesian error for open-top crate avoidance.
 
-  1. **Lift-over**: while EE is below the rim, chase a waypoint above the rim
-     and slow XY motion so the arm does not plow through the wall.
-  2. **SDF repulsion**: finite-difference grad of wall distance at the EE;
-     push out when ``phi < d_safe``.
+  1. **Lift → translate → descend**: palm below the rim lifts; once the palm
+     is clear, translate over the crate center; only then descend to the
+     grasp goal. Shoulder / elbow height do not gate the path.
+  2. **SDF repulsion**: finite-difference grad of wall clearance at the palm
+     and, when given, the elbow / shoulder; push out when ``phi - r < d_safe``.
   """
-  from homierl_mjlab.mdp.base_frame import rotate_world_to_base
-
   m = int(env_ids.numel())
   device = ee_w.device
   dtype = ee_w.dtype
@@ -240,40 +308,34 @@ def container_ik_avoidance_bias(
   inner_y_i = inner_y[env_ids]
   h_c_i = h_c[env_ids]
   t_wall_i = t_wall[env_ids]
-  rim_z = z_b_i + h_c_i
-  half_in_x = 0.5 * inner_x_i
-  half_in_y = 0.5 * inner_y_i
+  present_f = cont.present[env_ids]
 
-  # --- Lift-over waypoint (world) ---
-  wp = target_w.clone()
-  below = ee_w[:, 2] < (rim_z + float(lift_margin))
-  # Outside inner cavity in XY (still approaching / skirting walls).
-  outside = (torch.abs(ee_w[:, 0] - cx_i) > half_in_x) | (
-    torch.abs(ee_w[:, 1] - cy_i) > half_in_y
+  from homierl_mjlab.rl.stage3_bptt.geom_clearance import crate_entry_waypoint_yawed
+
+  wp, _, _, _ = crate_entry_waypoint_yawed(
+    ee_w,
+    target_w,
+    cx_i,
+    cy_i,
+    z_b_i,
+    inner_x_i,
+    inner_y_i,
+    h_c_i,
+    present_f,
+    cont.ref_yaw[env_ids],
+    lift_margin=float(lift_margin),
+    xy_slow=float(xy_slow),
+    inset=float(palm_radius),
   )
-  lift = present & below
-  skirt = lift & outside
-  # Raise waypoint above rim until EE clears.
-  wp[:, 2] = torch.where(
-    lift, torch.maximum(wp[:, 2], rim_z + float(lift_margin)), wp[:, 2]
-  )
-  # While skirting below the rim, only creep in XY toward the target.
-  creep = float(xy_slow)
-  wp_xy = ee_w[:, :2] + creep * (target_w[:, :2] - ee_w[:, :2])
-  wp[:, 0] = torch.where(skirt, wp_xy[:, 0], wp[:, 0])
-  wp[:, 1] = torch.where(skirt, wp_xy[:, 1], wp[:, 1])
 
   wp_b = world_to_base(robot, wp, env_ids)
-  ee_b = world_to_base(robot, ee_w, env_ids)
   tgt_b = world_to_base(robot, target_w, env_ids)
   # Bias = (waypoint - ee) - (target - ee) = waypoint - target in base.
-  lift_bias = (wp_b - tgt_b) * present.unsqueeze(-1).to(dtype=dtype)
+  gate = present.unsqueeze(-1).to(dtype=dtype)
+  lift_bias = (wp_b - tgt_b) * gate
 
-  # --- SDF repulsion at EE ---
-  pts = ee_w.unsqueeze(1)  # (M,1,3)
-  phi, _ = query_open_box_distance(
-    pts,
-    present=cont.present[env_ids],
+  query = dict(
+    present=present_f,
     cx=cx_i,
     cy=cy_i,
     z_b=z_b_i,
@@ -281,33 +343,52 @@ def container_ik_avoidance_bias(
     inner_y=inner_y_i,
     h_c=h_c_i,
     t_wall=t_wall_i,
+    d_safe=d_safe,
+    repulsion_gain=repulsion_gain,
     d_max=d_max,
+    fd_eps=fd_eps,
   )
-  phi0 = phi[:, 0]
-  eps = float(fd_eps)
-  eye = torch.eye(3, device=device, dtype=dtype)
-  grads = []
-  for ax in range(3):
-    pts_d = pts + eps * eye[ax].view(1, 1, 3)
-    phi_d, _ = query_open_box_distance(
-      pts_d,
-      present=cont.present[env_ids],
-      cx=cx_i,
-      cy=cy_i,
-      z_b=z_b_i,
-      inner_x=inner_x_i,
-      inner_y=inner_y_i,
-      h_c=h_c_i,
-      t_wall=t_wall_i,
-      d_max=d_max,
+  rep_b = _sphere_clearance_repulsion_base(
+    env, env_ids, ee_w, radius=float(palm_radius), **query
+  )
+  if elbow_w is not None:
+    rep_b = rep_b + _sphere_clearance_repulsion_base(
+      env, env_ids, elbow_w, radius=float(elbow_radius), **query
     )
-    grads.append((phi_d[:, 0] - phi0) / eps)
-  grad_w = torch.stack(grads, dim=-1)
-  grad_n = torch.linalg.norm(grad_w, dim=-1, keepdim=True).clamp(min=1e-6)
-  grad_hat_w = grad_w / grad_n
-  viol = torch.clamp(float(d_safe) - phi0, min=0.0)
-  rep_w = (float(repulsion_gain) * viol).unsqueeze(-1) * grad_hat_w
-  rep_b = rotate_world_to_base(robot, rep_w, env_ids)
-  rep_b = rep_b * present.unsqueeze(-1).to(dtype=dtype)
+  if shoulder_w is not None:
+    rep_b = rep_b + _sphere_clearance_repulsion_base(
+      env, env_ids, shoulder_w, radius=float(shoulder_radius), **query
+    )
+  return lift_bias + rep_b * gate
 
-  return lift_bias + rep_b
+
+def crate_entry_phase_masks(
+  env: ManagerBasedRlEnv,
+  palm_w: torch.Tensor,
+  *,
+  command_name: str = "container",
+  grasp_command_name: str = "grasp",
+  lift_margin: float = 0.08,
+  inset: float = 0.05,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Live lift / hover / descend masks for the active palm."""
+  from homierl_mjlab.rl.stage3_bptt.geom_clearance import crate_entry_waypoint_yawed
+
+  cont = env.command_manager.get_term(command_name)
+  grasp = env.command_manager.get_term(grasp_command_name)
+  cx, cy, z_b, inner_x, inner_y, h_c, _t_wall = _container_world_params(cont)
+  _wp, lift, hover, descend = crate_entry_waypoint_yawed(
+    palm_w,
+    grasp.target_pos_w,
+    cx,
+    cy,
+    z_b,
+    inner_x,
+    inner_y,
+    h_c,
+    cont.present,
+    cont.ref_yaw,
+    lift_margin=float(lift_margin),
+    inset=float(inset),
+  )
+  return lift, hover, descend

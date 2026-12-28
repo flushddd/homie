@@ -352,7 +352,12 @@ class TwistHeightCommand(UniformVelocityCommand):
     super(UniformVelocityCommand, self).compute(dt, env_ids)
     if self._joystick_get_env_idx is None:
       return
-    idx = self._joystick_get_env_idx()
+    view_idx = int(self._joystick_get_env_idx())
+    # Compare play (num_envs=2): banner says "same Viser cmds" — broadcast
+    # twist/height to every env. Old code only wrote the viewed idx, so env1
+    # kept the initial random resample vel while env0 walked → unfair/sideways.
+    n = int(self.num_envs)
+    ids = torch.arange(n, device=self.device, dtype=torch.long)
     base = float(self.cfg.base_height_target)
     target_height_on = (
       self._target_height_enabled is not None
@@ -361,36 +366,71 @@ class TwistHeightCommand(UniformVelocityCommand):
     if target_height_on and self._target_z_slider is not None:
       # Homie: height obs stays at base (0.74); reward tracks h_ref(tz).
       tz = float(self._target_z_slider.value)
-      self.is_target_height[idx] = 1.0
-      self.target_z[idx] = tz
-      self.height_command[idx] = 0.0
-      self.is_height_env[idx] = False
-      self.is_standing_env[idx] = True
+      self.is_target_height[ids] = 1.0
+      self.target_z[ids] = tz
+      self.height_command[ids] = 0.0
+      self.is_height_env[ids] = False
+      self.is_standing_env[ids] = True
       if self._h_ref_readout is not None:
         self._h_ref_readout.value = self._play_h_ref(tz)
     elif self._height_abs_slider is not None:
       abs_h = float(self._height_abs_slider.value)
       h_off = abs_h - base
-      self.height_command[idx] = h_off
+      self.height_command[ids] = h_off
       # Height-cmd squat path (Homie model_h).
       squatting = abs(h_off) > 1e-3
-      self.is_height_env[idx] = squatting
-      self.is_target_height[idx] = 0.0
-      self.target_z[idx] = 0.3
+      self.is_height_env[ids] = squatting
+      self.is_target_height[ids] = 0.0
+      self.target_z[ids] = 0.3
       if squatting:
-        self.is_standing_env[idx] = True
+        self.is_standing_env[ids] = True
       if self._h_ref_readout is not None:
         self._h_ref_readout.value = base
     if self._base_z_readout is not None:
       robot = self._env.scene["robot"]
-      self._base_z_readout.value = float(robot.data.root_link_pos_w[idx, 2].item())
+      v = min(max(view_idx, 0), n - 1)
+      self._base_z_readout.value = float(robot.data.root_link_pos_w[v, 2].item())
     # Velocity: Enable ON → follow sliders; Enable OFF → force zero (stand still).
     # Previously Enable OFF left random train velocities, so the robot kept walking.
     if self._joystick_active():
-      for i, s in enumerate(self._joystick_sliders):
-        self.vel_command_b[idx, i] = s.value
+      vx = float(self._joystick_sliders[0].value)
+      vy = float(self._joystick_sliders[1].value)
+      yaw = float(self._joystick_sliders[2].value)
+      self.vel_command_b[ids, 0] = vx
+      self.vel_command_b[ids, 1] = vy
+      self.vel_command_b[ids, 2] = yaw
+      # Homie never trains is_waist=1 with nonzero twist. Clear waist/reach so
+      # loco obs matches phase-2 walk (else forward + stale waist → strafe).
+      squatting = bool(self.is_height_env[ids[0]].item()) if n > 0 else False
+      if not target_height_on and not squatting:
+        self.is_standing_env[ids] = False
+      self._clear_grasp_for_loco(ids)
+      if abs(vx) + abs(vy) + abs(yaw) > 1e-3:
+        # Walking: don't let DLS pull the arm sideways against the base.
+        self._env._homie_play_arm_chase = False
     elif self._joystick_sliders:
-      self.vel_command_b[idx, :] = 0.0
+      self.vel_command_b[ids, :] = 0.0
+
+  def _clear_grasp_for_loco(self, env_ids: torch.Tensor | int) -> None:
+    """Drop waist/reach flags so twist is not OOD vs phase-2 walk."""
+    try:
+      grasp = self._env.command_manager.get_term("grasp")
+    except Exception:  # noqa: BLE001
+      return
+    if isinstance(env_ids, int):
+      env_ids = torch.tensor([env_ids], device=self.device, dtype=torch.long)
+    if env_ids.numel() == 0:
+      return
+    grasp.is_waist[env_ids] = 0.0
+    grasp.is_target[env_ids] = 0.0
+    if hasattr(grasp, "is_target_height"):
+      grasp.is_target_height[env_ids] = 0.0
+    grasp.target_position[env_ids] = 0.0
+    grasp.target_arm[env_ids] = 0.0
+    grasp.need_waist[env_ids] = 0.0
+    grasp.extend_dist[env_ids] = 0.0
+    if hasattr(grasp, "is_reachable"):
+      grasp.is_reachable[env_ids] = 0.0
 
 
 @dataclass(kw_only=True)

@@ -785,9 +785,15 @@ class GraspTargetCommand(CommandTerm):
     z_lo = float(self.cfg.pos_z[0]) + 0.3  # e.g. -0.7
     z_hi = float(self.cfg.pos_z[1]) + 0.3  # e.g. 0.5
     # Mild defaults: avoid deep squat on Enable (z≪0.3 → sudden h_ref drop).
-    x0 = 0.40
-    y0 = 0.12
-    z0 = 0.10
+    # Clamp into cfg ranges (Stage3 may narrow pos_y to the trained arm side).
+    def _clamp(v: float, lo: float, hi: float) -> float:
+      if lo > hi:
+        lo, hi = hi, lo
+      return float(min(max(v, lo), hi))
+
+    x0 = _clamp(0.40, x_lo, x_hi)
+    y0 = _clamp(0.12, y_lo, y_hi)
+    z0 = _clamp(0.10, z_lo, z_hi)
 
     with server.gui.add_folder(name.capitalize()):
       enabled = server.gui.add_checkbox(
@@ -804,18 +810,33 @@ class GraspTargetCommand(CommandTerm):
         "yes",
         "YES",
       )
+      # body-only stability play must not inherit oracle's default Arm chase ON
+      # (raised arms → teacher/student waist 后仰, looks like banana stand).
+      _force_hold = bool(
+        getattr(self._env, "_homie_play_force_hold_arms", False)
+      )
+      # Default OFF: forward Twist + Arm chase toward a lateral grasp made the
+      # base crab/strafe. Enable waist target → set XYZ → then Arm chase ON.
+      _chase0 = False
       arm_chase = server.gui.add_checkbox(
         "Arm chase (slow)",
-        initial_value=bool(_oracle),
+        initial_value=_chase0,
         hint=(
-          "OFF=hold arms (pose target freely). ON=slow IK toward target — for demo recording."
-          + (" [oracle: default ON; phase2 obs 99/14 + DLS]" if _oracle else "")
+          "OFF=hold arms (loco / Twist). ON=slow IK toward waist XYZ — "
+          "turn on only after Enable waist target (else sideways pull)."
+          + (" [body-only: forced OFF]" if _force_hold else "")
+          + (" [oracle remap]" if _oracle else "")
         ),
       )
-      self._env._homie_play_arm_chase = bool(_oracle)
+      self._env._homie_play_arm_chase = _chase0
 
       @arm_chase.on_update
       def _(_ev, _ac=arm_chase, _env=self._env) -> None:
+        if bool(getattr(_env, "_homie_play_force_hold_arms", False)):
+          _env._homie_play_arm_chase = False
+          if bool(_ac.value):
+            _ac.value = False
+          return
         _env._homie_play_arm_chase = bool(_ac.value)
 
       self._gui_arm_chase = arm_chase
